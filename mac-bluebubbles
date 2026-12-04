@@ -1,10 +1,11 @@
 #!/bin/sh
 
 # Welcome to the mac-bluebubbles machine script!
-# Sets up macOS as an iMessage bridge via BlueBubbles, which exposes
-# Messages.app via a web API for other machines to connect to. It runs
-# nothing else -- apps that use the bridge live elsewhere and reach it over
-# Tailscale.
+# Sets up an Apple Silicon Mac mini as an iMessage bridge via BlueBubbles,
+# which exposes Messages.app via a web API for other machines to connect to.
+# It is mostly headless (reached over SSH, Screen Sharing and Tailscale) but
+# keeps a few GUI apps for the occasional Screen Sharing session. Apps that
+# use the bridge live elsewhere and reach it over Tailscale.
 # After this script completes, follow the manual steps shown in the summary.
 
 # Ask for sudo upfront. It stays cached only until the first brew command, so
@@ -40,6 +41,18 @@ log_run() {
 trap 'ret=$?; log_run "$ret"; test $ret -ne 0 && printf "failed\n\n" >&2; exit $ret' EXIT
 set -e
 
+# Run with LAPTOP_DEBUG=1 for full command tracing -- helpful when diagnosing
+# exactly where a failure happened, since set -e otherwise exits silently
+# with no indication of which command failed beyond its own error output.
+[ -n "${LAPTOP_DEBUG:-}" ] && set -x
+
+echo "macOS: $(sw_vers -productVersion 2>/dev/null || echo unknown), arch: $(uname -m)"
+
+if [ "$(uname -m)" != "arm64" ]; then
+  echo "This script targets Apple Silicon (Homebrew in /opt/homebrew)." >&2
+  exit 1
+fi
+
 ###############################################################################
 # Root-level setup -- runs before Homebrew                                   #
 ###############################################################################
@@ -65,23 +78,6 @@ nc -z localhost 22 2>/dev/null || \
 
 nc -z localhost 5900 2>/dev/null || \
   sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist
-
-###############################################################################
-# Cleanup -- remove the old Internet Sharing setup                           #
-###############################################################################
-
-# This Mac used to share its Wi-Fi to the Ethernet ports. That's gone: nothing
-# is plugged into Ethernet, and the service this script loaded
-# (com.apple.InternetSharing.plist) no longer exists on current macOS, so the
-# load only printed "Load failed: 5". Remove the launchd daemon an older
-# version of this setup installed to rewrite the sharing config. Turn sharing
-# back on in System Settings -> General -> Sharing if it's ever needed.
-ICS_PLIST="/Library/LaunchDaemons/ai.openclaw.internet-sharing.plist"
-if [ -f "$ICS_PLIST" ]; then
-  echo "Removing the old Internet Sharing daemon ..."
-  sudo launchctl bootout system "$ICS_PLIST" 2>/dev/null || true
-  sudo rm -f "$ICS_PLIST" /usr/local/sbin/openclaw-ics
-fi
 
 ###############################################################################
 # zsh                                                                         #
@@ -134,50 +130,42 @@ done
 echo "macOS defaults configured."
 
 ###############################################################################
-# Power & Software Update -- lock down settings that cause silent downtime   #
+# Power -- stay up, and come back on its own after an outage or a freeze     #
 ###############################################################################
 
-# Sleeping or a silent point-release both take a headless box offline with no
-# one around to notice. Disable sleep outright (a headless box has no display
-# to protect and no battery to save), enable wake-on-LAN as a safety net in
-# case sleep is ever re-enabled, and auto-restart after a power interruption.
+# Disable sleep outright (no battery to save), enable wake-on-LAN as a safety
+# net in case sleep is ever re-enabled, and auto-restart after a power
+# interruption. macOS updates are left on automatic on purpose; turn them off
+# here if a point release ever breaks BlueBubbles.
 echo "Tuning pmset for unattended operation ..."
 sudo pmset -a sleep 0 displaysleep 0 disksleep 0 powernap 0 womp 1 autorestart 1
 
-# A background point update can silently strip root patches on OCLP-patched
-# hardware and lock out remote access -- disable automatic checks/downloads so
-# updates only happen when explicitly run by hand.
-echo "Disabling automatic macOS software updates ..."
-sudo softwareupdate --schedule off > /dev/null 2>&1 || true
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
-sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
+# Restart after a freeze. systemsetup may not support this on Apple Silicon,
+# so report what the machine says instead of failing the run.
+sudo systemsetup -setrestartfreeze on > /dev/null 2>&1 || true
+echo "Restart after freeze: $(sudo systemsetup -getrestartfreeze 2>&1 | head -1)"
+
+# Auto-login can't be scripted without the account password, and it needs
+# FileVault off: with FileVault on, a power cut parks the Mac at the pre-boot
+# login screen, which SSH can't reach. Both are manual steps in TODO.md below.
+if fdesetup status 2>/dev/null | grep -q "FileVault is On"; then
+  echo "WARNING: FileVault is on -- the Mac can't recover from a power cut unattended." >&2
+fi
 
 ###############################################################################
-# health-check -- warn before hardware trouble takes the box down            #
+# health-check -- warn before trouble takes the box down                     #
 ###############################################################################
 
-# Runs as root every 15 minutes (needs root for smartctl/powermetrics) and
-# checks the things most likely to precede an unattended failure: a failing
-# drive, a full disk, heavy swapping, an overheating CPU, a stalled fan, lost
-# AC power (if a UPS is connected and macOS recognizes it), and whether
-# BlueBubbles/Messages.app are still up. Every run appends one summary line
-# to the log for trend-watching -- no push/text/email wiring for now, just
+# Runs as root every 15 minutes and checks the things most likely to precede
+# an unattended failure: a full disk, heavy swapping, lost AC power (if a UPS
+# is connected and macOS recognizes it), and whether BlueBubbles/Messages.app
+# are still up. Every run appends one summary line to the log for
+# trend-watching -- no push/text/email wiring for now, just
 # `tail -f /var/log/laptop-health.log` (or grep it) when checking in.
-# Installed here, before Homebrew, to stay inside the cached sudo; on a fresh
-# Mac the first run skips SMART until brew installs smartmontools and jq.
 HEALTH_SCRIPT="$HOME/Scripts/health-check.sh"
 mkdir -p "$HOME/Scripts"
 cat > "$HEALTH_SCRIPT" <<'HEALTHSH'
 #!/bin/zsh
-
-# Homebrew's bin isn't on root's PATH by default (jq/smartctl come from brew).
-if [ -d /opt/homebrew/bin ]; then
-  PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
-else
-  PATH="/usr/local/bin:/usr/local/sbin:$PATH"
-fi
-export PATH
 
 LOG="/var/log/laptop-health.log"
 
@@ -188,36 +176,16 @@ add_alert() {
   if [ -n "$alerts" ]; then alerts="$alerts; $1"; else alerts="$1"; fi
 }
 
-# SMART health -- catches a drive failing before it takes the box down. Some
-# older Apple SSDs don't expose SMART over their proprietary controller;
-# treat "not supported" as informational rather than a fault.
-for disk in $(diskutil list -plist | plutil -convert json -o - - 2>/dev/null | jq -r '.WholeDisks[]?' 2>/dev/null); do
-  smart_out=$(smartctl -H "/dev/$disk" 2>&1)
-  case "$smart_out" in
-    *FAILED*) add_alert "SMART: /dev/$disk reports FAILED" ;;
-  esac
-done
-
 # Disk space
 disk_pct=$(df -P / | awk 'NR==2 { gsub("%","",$5); print $5 }')
 [ -n "$disk_pct" ] && [ "$disk_pct" -ge 90 ] && add_alert "Disk: / is ${disk_pct}% full"
 
-# Swap -- heavy sustained swapping on a 64GB box usually means something is
+# Swap -- heavy sustained swapping on a 16GB box usually means something is
 # leaking or misconfigured, and precedes the box grinding to a halt.
 swap_used=$(sysctl -n vm.swapusage 2>/dev/null | grep -o 'used = [0-9.]*M' | grep -o '[0-9.]*')
-if [ -n "$swap_used" ] && awk "BEGIN { exit !($swap_used > 8192) }"; then
+if [ -n "$swap_used" ] && awk "BEGIN { exit !($swap_used > 4096) }"; then
   add_alert "Memory: swap usage is ${swap_used}MB"
 fi
-
-# Thermal -- catches the aging-paste failure mode (rising idle temps) and a
-# dead/stalled fan before either causes a thermal shutdown.
-smc_out=$(powermetrics -n 1 -i 1000 --samplers smc 2>/dev/null)
-cpu_temp=$(echo "$smc_out" | grep -i "CPU die temperature" | grep -o '[0-9.]*' | head -1)
-if [ -n "$cpu_temp" ] && awk "BEGIN { exit !($cpu_temp > 85) }"; then
-  add_alert "Thermal: CPU die temperature is ${cpu_temp}C"
-fi
-fan_rpm=$(echo "$smc_out" | grep -i "Fan:" | grep -o '[0-9]*' | head -1)
-[ -n "$fan_rpm" ] && [ "$fan_rpm" -eq 0 ] && add_alert "Thermal: fan reads 0 RPM"
 
 # Power -- only fires if a UPS is connected and macOS recognizes it.
 batt_line=$(pmset -g batt 2>/dev/null | head -1)
@@ -229,9 +197,9 @@ esac
 pgrep -x BlueBubbles > /dev/null 2>&1 || add_alert "BlueBubbles is not running"
 pgrep -x Messages > /dev/null 2>&1 || add_alert "Messages.app is not running"
 
-printf '%s\tdisk=%s%%\tswap=%sMB\tcpu=%sC\tfan=%sRPM\talerts=%s\t%s\n' \
+printf '%s\tdisk=%s%%\tswap=%sMB\talerts=%s\t%s\n' \
   "$(date '+%Y-%m-%dT%H:%M:%S%z')" "${disk_pct:-?}" "${swap_used:-0}" \
-  "${cpu_temp:-?}" "${fan_rpm:-?}" "$alert_count" "${alerts:-none}" >> "$LOG"
+  "$alert_count" "${alerts:-none}" >> "$LOG"
 HEALTHSH
 chmod +x "$HEALTH_SCRIPT"
 
@@ -269,74 +237,45 @@ if ! command -v brew > /dev/null 2>&1; then
   NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh')"
 fi
 
-# x86_64: /usr/local  |  arm64: /opt/homebrew
-if [ "$(uname -m)" = "arm64" ]; then
-  eval "$(/opt/homebrew/bin/brew shellenv)"
-else
-  eval "$(/usr/local/bin/brew shellenv)"
-fi
+eval "$(/opt/homebrew/bin/brew shellenv)"
 
 echo "Updating Homebrew ..."
 brew update --force
-
-# Homebrew ships no bottles for Intel macOS, so every outdated formula is
-# rebuilt from source -- and some (anything needing rust or llvm) take hours
-# or break outright. On Intel, install what's missing but leave installed
-# formulae alone; casks are prebuilt binaries, so those still upgrade.
-if [ "$(uname -m)" = "arm64" ]; then
-  _bundle_flags=""
-else
-  _bundle_flags="--no-upgrade"
-fi
 
 # Adopt any cask below that's already present but wasn't installed via
 # Homebrew (e.g. an app installed by hand) instead of failing the whole bundle.
 export HOMEBREW_CASK_OPTS="--adopt"
 
-# --adopt only covers casks. Formulae have no equivalent: if something other
-# than Homebrew already put a tailscale CLI in the bin dir (e.g. the Tailscale
-# app's "Install CLI"), brew can't link its own and fails the bundle. Leave
-# tailscale to whatever installed it -- Homebrew's links point into Cellar,
-# so anything else at that path is someone else's.
-_tailscale_bin="$(brew --prefix)/bin/tailscale"
-if { [ -e "$_tailscale_bin" ] || [ -L "$_tailscale_bin" ]; } &&
-   ! readlink "$_tailscale_bin" 2>/dev/null | grep -q '/Cellar/tailscale/'; then
-  echo "Found a non-Homebrew tailscale at $_tailscale_bin -- skipping Homebrew's ..."
-  _tailscale_brew=""
-else
-  _tailscale_brew='brew "tailscale"'
-fi
-
-# shellcheck disable=SC2086
-brew bundle $_bundle_flags --file=- <<EOF
-# GUI apps for logging in at the box itself; otherwise it's managed over SSH.
-# BlueBubbles itself is installed below, not here. Keep this list in sync with
-# _keep_casks in the cleanup below.
+brew bundle --file=- <<EOF
+# GUI apps for the occasional Screen Sharing session; otherwise the Mac is
+# managed over SSH. BlueBubbles itself is installed below, not here.
 cask "alfred"
+cask "google-chrome"
 cask "iterm2"
 cask "rectangle"
+cask "slack"
+cask "textmate"
+
+# Dev tools
+brew "gh"
+brew "git"
+brew "mise"
 
 # Config manipulation
 brew "jq"
 brew "yq"
 
-# Networking
+# Networking -- the formula (not the cask) runs tailscaled as a root launchd
+# daemon at boot, before anyone logs in
 brew "curl"
+brew "tailscale"
 brew "wget"
-$_tailscale_brew
-
-# Health monitoring -- SMART status for the health-check LaunchDaemon below
-brew "smartmontools"
 
 # Terminal multiplexer
 brew "tmux"
 EOF
 
-if [ "$(uname -m)" = "arm64" ]; then
-  brew upgrade
-else
-  brew upgrade --cask
-fi
+brew upgrade
 
 ###############################################################################
 # BlueBubbles -- installed from its GitHub release, not Homebrew             #
@@ -344,19 +283,14 @@ fi
 
 # Homebrew disabled the bluebubbles cask on 2026-09-01 because the app isn't
 # notarized (fails Gatekeeper), so brew refuses to install it. Install the
-# same release the cask pinned, checked against the cask's checksums. A Mac
-# that already has the app (including one installed by the old cask) is left
-# alone. BlueBubbles updates itself from inside the app.
+# same release the cask pinned, checked against the cask's checksum. A Mac
+# that already has the app is left alone. BlueBubbles updates itself from
+# inside the app.
 BLUEBUBBLES_APP="/Applications/BlueBubbles.app"
 if [ ! -d "$BLUEBUBBLES_APP" ]; then
   _bb_version="1.9.9"
-  if [ "$(uname -m)" = "arm64" ]; then
-    _bb_dmg="BlueBubbles-$_bb_version-arm64.dmg"
-    _bb_sha256="fafd650c883f52e7494a6625e45249f2144d197378a4d57143ccf6198bb2e862"
-  else
-    _bb_dmg="BlueBubbles-$_bb_version.dmg"
-    _bb_sha256="9681e65f60214a6a95f3bd12b57bd4cc8ad6d8f58cd9c1d8811b2a4606ad7c04"
-  fi
+  _bb_dmg="BlueBubbles-$_bb_version-arm64.dmg"
+  _bb_sha256="fafd650c883f52e7494a6625e45249f2144d197378a4d57143ccf6198bb2e862"
 
   echo "Installing BlueBubbles $_bb_version ..."
   _bb_tmp="$(mktemp -d)"
@@ -370,75 +304,44 @@ if [ ! -d "$BLUEBUBBLES_APP" ]; then
 fi
 
 ###############################################################################
-# Cleanup -- remove casks this Mac doesn't need                              #
-###############################################################################
-
-# The Mac is managed over SSH, so it keeps BlueBubbles plus a few apps for
-# logging in at the box. Uninstall every other Homebrew-managed cask (e.g.
-# google-chrome, slack). Apps installed outside Homebrew aren't listed by brew
-# and are left alone. Re-running is a no-op. bluebubbles stays on the list for
-# Macs where the old cask installed it; brew warns it's disabled but the app
-# keeps working.
-_keep_casks="alfred bluebubbles iterm2 rectangle"
-for _cask in $(brew list --cask 2>/dev/null || true); do
-  case " $_keep_casks " in
-    *" $_cask "*) ;;
-    *)
-      echo "Uninstalling cask $_cask -- this Mac only runs BlueBubbles ..."
-      brew uninstall --cask "$_cask"
-      ;;
-  esac
-done
-
-###############################################################################
-# Cleanup -- remove the deploy-target setup this Mac briefly had             #
-###############################################################################
-
-# This Mac used to also be a Node app deploy target (mise, Postgres, Valkey /
-# Redis). That moved off it: Homebrew builds everything from source on Intel,
-# which made the extra services too brittle to keep here. Undo that setup.
-# Every step checks before acting, so re-running is a no-op. Database data
-# directories under $(brew --prefix)/var are left alone -- delete them by hand.
-for _formula in $(brew list --formula 2>/dev/null | grep -E '^(postgresql(@[0-9]+)?|valkey|redis|mise)$' || true); do
-  echo "Removing Homebrew $_formula -- this Mac only runs BlueBubbles ..."
-  sudo brew services stop "$_formula" > /dev/null 2>&1 || true
-  brew services stop "$_formula" > /dev/null 2>&1 || true
-  brew uninstall --force "$_formula"
-  _removed_formulae=1
-done
-
-# Drop dependencies nothing needs any more (only when something was removed,
-# so a clean run doesn't prune formulae for unrelated reasons).
-if [ -n "${_removed_formulae:-}" ]; then
-  brew autoremove
-fi
-
-# mise installed from its prebuilt binary lands in ~/.local/bin; implode removes
-# the binary plus every runtime it installed.
-if [ -x "$HOME/.local/bin/mise" ]; then
-  echo "Removing mise ..."
-  "$HOME/.local/bin/mise" implode --yes
-fi
-
-# Take out the line earlier versions of this script added to activate mise.
-# grep exits 1 when it filters out every line, which is still a success here.
-ZPROFILE="$HOME/.zprofile.local"
-# shellcheck disable=SC2016
-if grep -qxF 'eval "$(mise activate zsh)"' "$ZPROFILE" 2>/dev/null; then
-  echo "Removing mise activation from $ZPROFILE ..."
-  grep -vxF 'eval "$(mise activate zsh)"' "$ZPROFILE" > "$ZPROFILE.tmp" || true
-  mv "$ZPROFILE.tmp" "$ZPROFILE"
-fi
-
-###############################################################################
 # Tailscale -- start daemon (run 'sudo tailscale up' to authenticate)       #
 ###############################################################################
 
-# Only when Homebrew owns tailscale; otherwise whatever installed it runs it.
-# This comes after brew, so on a Mac that uses Homebrew's tailscale sudo asks
-# for the password again here.
-if [ -n "$_tailscale_brew" ]; then
-  sudo brew services start tailscale
+# This comes after brew, so sudo asks for the password again here.
+sudo brew services start tailscale
+
+###############################################################################
+# Node.js -- via mise, re-resolved to the latest LTS on every run            #
+###############################################################################
+
+# `mise use --global` just sets the fallback used outside any pinned repo;
+# deploys bring their own version via mise.toml/.nvmrc. A launchd job can't
+# rely on the shell activation below -- point it at `mise exec` or the shims
+# in ~/.local/share/mise/shims.
+echo "Setting up mise and Node.js ..."
+mise use --global node@lts
+echo "Node.js LTS set as global default via mise: $(mise exec node -- node -v 2>/dev/null || echo 'unable to verify')"
+
+ZPROFILE="$HOME/.zprofile.local"
+if ! grep -qF 'mise activate' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\neval "$(mise activate zsh)"\n' >> "$ZPROFILE"
+fi
+
+###############################################################################
+# Claude Code CLI -- native installer                                         #
+###############################################################################
+
+if ! command -v claude > /dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; then
+  echo "Installing Claude Code CLI ..."
+  /bin/bash -c "$(curl -fsSL https://claude.ai/install.sh)"
+else
+  echo "Claude Code CLI already installed, skipping."
+fi
+
+if ! grep -qF '.local/bin' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$ZPROFILE"
 fi
 
 ###############################################################################
@@ -489,7 +392,12 @@ launchctl bootstrap "gui/$(id -u)" "$POKE_PLIST"
 
 _ok() { sh -c "$1" > /dev/null 2>&1 && printf 'x' || printf ' '; }
 
+_FV=$(_ok "fdesetup status | grep -q 'FileVault is Off'")
+_AUTOLOGIN=$(_ok "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser")
 _TS=$(_ok "tailscale status")
+_CLAUDE=$(_ok "claude auth status")
+_GIT=$(_ok "git config --global user.name | grep -q . && git config --global user.email | grep -q .")
+_GH=$(_ok "gh auth status")
 _BB=$(_ok "pgrep -x BlueBubbles")
 _GENERATED=$(date '+%Y-%m-%d %H:%M:%S')
 TODO_FILE="$HOME/TODO.md"
@@ -499,36 +407,42 @@ cat > "$TODO_FILE" <<EOF
 
 _Last updated: $_GENERATED — rerun mac-bluebubbles to refresh status._
 
+- [$_FV] Turn FileVault off: System Settings → Privacy & Security → FileVault (or \`sudo fdesetup disable\`). With it on, a power cut leaves the Mac stuck at the pre-boot login screen
+- [$_AUTOLOGIN] Enable auto-login: System Settings → Users & Groups → Automatically log in as (only offered once FileVault is off). Messages.app and BlueBubbles need a logged-in session
 - [$_TS] Authenticate Tailscale: \`sudo tailscale up\`
-- [$_BB] Launch BlueBubbles, sign in with Apple ID, enable REST API (Settings → Server → enable REST API), note the server URL and password
-- [ ] Approve Automation permission — macOS will prompt when osascript first accesses Messages.app; allow in System Settings → Privacy & Security → Automation
+- [$_CLAUDE] Authenticate Claude CLI: \`claude\` (interactive TTY required -- use SSH or Screen Sharing)
+- [$_GIT] Set git identity: \`git config --global user.name "Name" && git config --global user.email "you@example.com"\`
+- [$_GH] Authenticate GitHub CLI: \`gh auth login\`
 - [ ] Sign into iMessage — Messages.app → Settings → iMessage
-- [ ] On the machine connecting to this bridge, supply the BlueBubbles server URL and password
+- [$_BB] Launch BlueBubbles, sign in with Apple ID, enable REST API (Settings → Server → enable REST API), note the server URL and password
+- [ ] Grant BlueBubbles Full Disk Access and Accessibility — System Settings → Privacy & Security
+- [ ] Approve Automation permission — macOS will prompt when osascript first accesses Messages.app; allow in System Settings → Privacy & Security → Automation
+- [ ] Optional: BlueBubbles Private API (reactions, typing, edits) needs SIP disabled from Recovery -- see the BlueBubbles docs first
+- [ ] On the machine connecting to this bridge, supply the BlueBubbles server URL and password (use the Tailscale IP, not a MagicDNS name, until MagicDNS is confirmed working here)
 EOF
 
 ###############################################################################
 # Summary                                                                     #
 ###############################################################################
 
-LOCAL_IP="$(ipconfig getifaddr en2 2>/dev/null || echo 'unknown')"
+# Whichever interface carries the default route, so this holds when the Mac
+# moves from Wi-Fi to Ethernet.
+_iface="$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')"
+LOCAL_IP="$(ipconfig getifaddr "${_iface:-en0}" 2>/dev/null || echo 'unknown')"
 
 echo ""
 echo "============================================================"
 echo "Setup complete. This Mac is an iMessage bridge via BlueBubbles."
 echo ""
-echo "Local IP (WiFi):  $LOCAL_IP"
+echo "Local IP:         $LOCAL_IP"
 echo "SSH:              ssh $USER@$LOCAL_IP"
 echo "Screen Sharing:   vnc://$LOCAL_IP"
 echo ""
-if [ -n "$_tailscale_brew" ]; then
-  echo "Tailscale: daemon started -- run 'sudo tailscale up' to authenticate."
-else
-  echo "Tailscale: provided outside Homebrew ($_tailscale_bin) -- not managed here."
-fi
+echo "Tailscale: daemon started -- run 'sudo tailscale up' to authenticate."
 echo "After auth, SSH and Screen Sharing work from anywhere via Tailscale IP."
 echo ""
 echo "Health checks: every 15 min via LaunchDaemon (com.laptop.health-check)."
-echo "  SMART, disk space, swap, CPU temp/fan, UPS power, service liveness."
+echo "  Disk space, swap, UPS power, service liveness."
 echo "  Log: /var/log/laptop-health.log (tail it -- no alerting configured)."
 echo ""
 echo "Manual steps: $TODO_FILE"
