@@ -319,6 +319,17 @@ View the most recent runs with:
 column -t -s "$(printf '\t')" ~/.laptop/runs.log | tail
 ```
 
+Per-run logs (mac-bluebubbles)
+------------------------------
+
+`mac-bluebubbles` also records a full log of each run in
+`~/.laptop/logs/mac-bluebubbles-<timestamp>.log` (mode 600, newest 20 kept;
+override the directory with `LAPTOP_LOG_DIR`). The log holds everything the
+script printed plus a line-numbered trace of every command it ran. The trace
+stays out of the terminal unless you set `LAPTOP_DEBUG=1`. When a run fails, the
+script prints the log path and the last commands it ran. Logs are not
+committed; copy one out of the box to share it.
+
 Contributing
 ------------
 

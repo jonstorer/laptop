@@ -8,12 +8,46 @@
 # use the bridge live elsewhere and reach it over Tailscale.
 # After this script completes, follow the manual steps shown in the summary.
 
+# Full-run capture -- everything the script prints (stdout and stderr) is also
+# written to a per-run log, along with a line-numbered trace of every command
+# it runs. The trace goes to the log only, so the terminal stays readable
+# (LAPTOP_DEBUG=1 shows it on the terminal too). After a failure the script
+# prints the log path and the last commands it ran. Logs live outside the repo
+# in ~/.laptop/logs (override with LAPTOP_LOG_DIR), mode 600, newest 20 kept.
+# If the log can't be set up, the script carries on without it.
+LAPTOP_LOG_DIR="${LAPTOP_LOG_DIR:-$HOME/.laptop/logs}"
+LAPTOP_LOG="$LAPTOP_LOG_DIR/mac-bluebubbles-$(date +%Y%m%dT%H%M%S).log"
+LAPTOP_TEE_PID=""
+_fifo="$LAPTOP_LOG_DIR/.fifo.$$"
+if (umask 077; mkdir -p "$LAPTOP_LOG_DIR" && : > "$LAPTOP_LOG" && mkfifo "$_fifo") 2>/dev/null; then
+  # Oldest logs beyond the newest 20 (this run's log is already one of them)
+  # shellcheck disable=SC2012
+  ls -t "$LAPTOP_LOG_DIR"/mac-bluebubbles-*.log 2>/dev/null | tail -n +21 | xargs rm -f
+  exec 3>&1 4>&2   # keep the terminal reachable for the exit summary
+  if [ -n "${LAPTOP_DEBUG:-}" ]; then
+    tee -a "$LAPTOP_LOG" < "$_fifo" &
+  else
+    tee -a "$LAPTOP_LOG" < "$_fifo" | grep --line-buffered -v '^+* \[trace ' &
+  fi
+  LAPTOP_TEE_PID=$!
+  exec > "$_fifo" 2>&1
+  rm -f "$_fifo"
+  PS4='+ [trace ${LINENO}] '
+  set -x
+  echo "=== mac-bluebubbles $(date '+%Y-%m-%dT%H:%M:%S%z') host=$(hostname) user=$USER shell=${BASH_VERSION:-unknown} debug=${LAPTOP_DEBUG:-0}"
+  echo "Logging to $LAPTOP_LOG"
+else
+  LAPTOP_LOG=""
+  echo "Warning: could not set up $LAPTOP_LOG_DIR; continuing without a log file." >&2
+fi
+
 # Ask for sudo upfront. It stays cached only until the first brew command, so
 # root-level setup runs before Homebrew (see below).
 sudo -v
 
-# Keep using sudo so the permissions don't time out
-while true; do sudo -n true; sleep 10; kill -0 "$$" || exit; done 2>/dev/null &
+# Keep using sudo so the permissions don't time out. Its output goes nowhere,
+# so it never holds the log pipe open after the script ends.
+while true; do sudo -n true; sleep 10; kill -0 "$$" || exit; done >/dev/null 2>&1 &
 
 # Run logging -- append one tab-separated line per run to ~/.laptop/runs.log so
 # it's easy to see which script ran on which host, when, for how long, against
@@ -37,14 +71,38 @@ log_run() {
     "$_outcome" "$_dur" "$_ret" >> "$HOME/.laptop/runs.log"
 }
 
-# shellcheck disable=SC2154
-trap 'ret=$?; log_run "$ret"; test $ret -ne 0 && printf "failed\n\n" >&2; exit $ret' EXIT
-set -e
+# Runs on every exit. Records the run, then hands the terminal back and waits
+# (up to 5s) for the log writer to flush, so the summary below is the last
+# thing printed. A background process that inherited the log pipe could keep
+# the writer alive, hence the bound.
+finish() {
+  set +x
+  _ret="$1"
+  log_run "$_ret"
+  if [ -n "$LAPTOP_TEE_PID" ]; then
+    exec 1>&3 2>&4 3>&- 4>&-
+    _n=0
+    while kill -0 "$LAPTOP_TEE_PID" 2>/dev/null && [ "$_n" -lt 50 ]; do
+      sleep 0.1
+      _n=$((_n + 1))
+    done
+  fi
+  if [ "$_ret" -ne 0 ]; then
+    printf '\nfailed (exit %s)\n' "$_ret" >&2
+    if [ -n "$LAPTOP_LOG" ]; then
+      echo "Last commands run:" >&2
+      grep '\[trace ' "$LAPTOP_LOG" | grep -v 'set +x\|finish\|log_run' | tail -n 8 >&2
+    fi
+  fi
+  if [ -n "$LAPTOP_LOG" ]; then
+    printf 'Full log: %s\n\n' "$LAPTOP_LOG" >&2
+    printf 'exit=%s\n' "$_ret" >> "$LAPTOP_LOG"
+  fi
+  exit "$_ret"
+}
 
-# Run with LAPTOP_DEBUG=1 for full command tracing -- helpful when diagnosing
-# exactly where a failure happened, since set -e otherwise exits silently
-# with no indication of which command failed beyond its own error output.
-[ -n "${LAPTOP_DEBUG:-}" ] && set -x
+trap 'finish $?' EXIT
+set -e
 
 echo "macOS: $(sw_vers -productVersion 2>/dev/null || echo unknown), arch: $(uname -m)"
 
