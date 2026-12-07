@@ -362,13 +362,6 @@ if [ ! -d "$BLUEBUBBLES_APP" ]; then
 fi
 
 ###############################################################################
-# Tailscale -- start daemon (run 'sudo tailscale up' to authenticate)       #
-###############################################################################
-
-# This comes after brew, so sudo asks for the password again here.
-sudo brew services start tailscale
-
-###############################################################################
 # Node.js -- via mise, re-resolved to the latest LTS on every run            #
 ###############################################################################
 
@@ -445,14 +438,52 @@ launchctl bootout "gui/$(id -u)/com.user.poke-messages" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$POKE_PLIST"
 
 ###############################################################################
-# TODO.md -- manual steps with live status                                   #
+# Tailscale -- install if missing, start the daemon, authenticate if needed  #
+###############################################################################
+
+# Last on purpose: authenticating waits on a browser login, so everything
+# above has already finished by then. The Brewfile installs the formula; the
+# check below covers it being missing anyway. Three cases:
+#   not installed          -> install, start, authenticate
+#   installed, not authed  -> start (no-op if running), authenticate
+#   installed and authed   -> nothing to do
+# Authentication prints a login URL and waits for it to be approved; if that
+# doesn't happen in time the script carries on and TODO.md shows it unchecked.
+# Status reads need no root, but starting the daemon and `up` do.
+# shellcheck disable=SC2016
+_TS_CHECK='[ "$(tailscale status --json 2>/dev/null | jq -r ".BackendState // empty")" = Running ]'
+
+command -v tailscale > /dev/null 2>&1 || brew install tailscale
+
+echo "Starting tailscaled (sudo asks for the password again after brew) ..."
+sudo brew services start tailscale
+
+# Give the daemon a few seconds to open its socket
+_n=0
+while [ -z "$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty')" ] && [ "$_n" -lt 15 ]; do
+  sleep 1
+  _n=$((_n + 1))
+done
+
+if sh -c "$_TS_CHECK"; then
+  echo "Tailscale already authenticated."
+else
+  echo "Tailscale is not authenticated. Open the login URL below to approve this Mac ..."
+  sudo tailscale up --timeout 300s || \
+    echo "Tailscale authentication did not finish; run 'sudo tailscale up' later (see TODO.md)."
+fi
+
+###############################################################################
+# Final status + TODO.md -- manual steps with live status                    #
 ###############################################################################
 
 _ok() { sh -c "$1" > /dev/null 2>&1 && printf 'x' || printf ' '; }
 
 _FV=$(_ok "fdesetup status | grep -q 'FileVault is Off'")
 _AUTOLOGIN=$(_ok "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser")
-_TS=$(_ok "tailscale status")
+_SSH=$(_ok "nc -z localhost 22")
+_VNC=$(_ok "nc -z localhost 5900")
+_TS=$(_ok "$_TS_CHECK")
 _CLAUDE=$(_ok "claude auth status")
 _GIT=$(_ok "git config --global user.name | grep -q . && git config --global user.email | grep -q .")
 _GH=$(_ok "gh auth status")
@@ -467,7 +498,11 @@ _Last updated: $_GENERATED — rerun mac-bluebubbles to refresh status._
 
 - [$_FV] Turn FileVault off: System Settings → Privacy & Security → FileVault (or \`sudo fdesetup disable\`). With it on, a power cut leaves the Mac stuck at the pre-boot login screen
 - [$_AUTOLOGIN] Enable auto-login: System Settings → Users & Groups → Automatically log in as (only offered once FileVault is off). Messages.app and BlueBubbles need a logged-in session
+- [$_SSH] Remote Login (SSH) is listening on port 22. If not: \`sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist\`, or System Settings → General → Sharing → Remote Login
+- [$_VNC] Screen Sharing is listening on port 5900. If not: System Settings → General → Sharing → Screen Sharing (or \`sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist\`)
 - [$_TS] Authenticate Tailscale: \`sudo tailscale up\`
+- [ ] Disable Tailscale key expiry for this machine in the Tailscale admin console (Machines → this Mac → Disable key expiry). Otherwise it drops off the tailnet after about 180 days and SSH and Screen Sharing stop working
+- [ ] Copy your SSH key to this Mac so you can stop using the password: from your main machine, \`ssh-copy-id $USER@<tailscale-ip>\`
 - [$_CLAUDE] Authenticate Claude CLI: \`claude\` (interactive TTY required -- use SSH or Screen Sharing)
 - [$_GIT] Set git identity: \`git config --global user.name "Name" && git config --global user.email "you@example.com"\`
 - [$_GH] Authenticate GitHub CLI: \`gh auth login\`
@@ -496,9 +531,14 @@ echo "Local IP:         $LOCAL_IP"
 echo "SSH:              ssh $USER@$LOCAL_IP"
 echo "Screen Sharing:   vnc://$LOCAL_IP"
 echo ""
-echo "Tailscale: daemon started -- run 'sudo tailscale up' to authenticate."
-echo "After auth, SSH and Screen Sharing work from anywhere via Tailscale IP."
+echo "Status:"
+echo "  [$_SSH] SSH listening (port 22)"
+echo "  [$_VNC] Screen Sharing listening (port 5900)"
+echo "  [$_TS] Tailscale authenticated and running"
 echo ""
+case "$_SSH$_VNC$_TS" in
+  *" "*) echo "Anything unchecked above: see the matching item in $TODO_FILE."; echo "" ;;
+esac
 echo "Health checks: every 15 min via LaunchDaemon (com.laptop.health-check)."
 echo "  Disk space, swap, UPS power, service liveness."
 echo "  Log: /var/log/laptop-health.log (tail it -- no alerting configured)."
