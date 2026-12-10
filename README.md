@@ -13,7 +13,7 @@ Requirements
 Support For:
 
 * macOS (Apple Silicon) — `mac-agentic`
-* macOS (Apple Silicon or Intel x86_64) — `mac-bluebubbles`
+* macOS (Apple Silicon) — `mac-bluebubbles`
 * macOS (Apple Silicon) — `mac-headless`
 * macOS (Intel x86_64) — `mac-x86_64`
 * Ubuntu 26.04 LTS (amd64) — `ubuntu`
@@ -38,9 +38,9 @@ Human dev machine with AI workflows: Claude, Ollama, VS Code, Claude Code.
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-agentic' | sh
 ```
 
-#### Mac — BlueBubbles iMessage Bridge (Apple Silicon or Intel x86_64)
+#### Mac — BlueBubbles iMessage Bridge (Apple Silicon)
 
-Sets up a Mac as an iMessage bridge via BlueBubbles, which exposes Messages.app via a web API for other machines to connect to over Tailscale. Also disables sleep and automatic macOS updates (both cause silent downtime on a headless box), and installs a health-check LaunchDaemon that watches SMART status, disk space, swap, CPU temp/fan, UPS power, and service liveness every 15 minutes, logging to `/var/log/laptop-health.log`.
+Sets up a Mac mini as an iMessage bridge via BlueBubbles, which exposes Messages.app via a web API for other machines to connect to over Tailscale. Also disables sleep (a headless box has nothing to protect) and installs a health-check LaunchDaemon that watches disk space, swap, UPS power, and service liveness every 15 minutes, logging to `/var/log/laptop-health.log`.
 
 ```sh
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-bluebubbles' | sh
@@ -148,35 +148,35 @@ Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 Sets zsh as the default shell and applies macOS defaults (including disabling Time Machine new-disk prompts).
 
-#### Mac — OpenClaw iMessage Bridge (Apple Silicon or Intel x86_64)
+#### Mac — BlueBubbles iMessage Bridge (Apple Silicon)
 
-Uses [Homebrew](http://brew.sh/) for package management. Works on both Apple Silicon and Intel x86_64 (including the 2013 Mac Pro).
+Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 **BlueBubbles:** installed from its GitHub release (v1.9.9, checksum-verified) if `/Applications/BlueBubbles.app` is missing. Homebrew disabled its cask on 2026-09-01 because the app fails Gatekeeper.
 
-**Casks:** alfred, iterm2 and rectangle for logging in at the box itself; it is otherwise managed over SSH. They are adopted if already installed outside Homebrew. Every other Homebrew-installed cask (e.g. google-chrome, slack) is uninstalled, except a bluebubbles cask left by earlier runs.
+**Casks:** alfred, google-chrome, iterm2, rectangle, slack and textmate, for the occasional Screen Sharing session; the Mac is otherwise managed over SSH. They are adopted if already installed outside Homebrew.
 
-**CLI tools:** jq, yq, curl, wget, tailscale, smartmontools, tmux. Homebrew's tailscale is skipped if a non-Homebrew `tailscale` CLI (e.g. from the Tailscale app) is already in Homebrew's bin dir.
+**CLI tools:** gh, git, mise, jq, yq, curl, wget, tailscale, tmux.
 
-**Intel upgrades:** Homebrew ships no bottles for Intel macOS, so on Intel the script installs missing formulae but doesn't upgrade installed ones (that means rebuilding them from source); casks still upgrade.
+**Node.js:** mise installs the latest LTS as the global fallback; deploys pin their own via `mise.toml`/`.nvmrc`.
 
-**Nothing else:** apps that use the bridge run elsewhere and reach it over Tailscale. The script removes anything left from when this Mac was also a deploy target: it stops and uninstalls Homebrew's postgresql, valkey, redis and mise (then `brew autoremove`), runs `mise implode` on a prebuilt mise in `~/.local/bin`, and drops the `mise activate` line from `~/.zprofile.local`. Database data directories under Homebrew's `var` are left for you to delete.
+**Claude Code:** installed with the native installer.
 
 **SSH:** Remote Login enabled for remote access.
 
 **Screen Sharing:** enabled for remote desktop.
 
-**Tailscale:** installed and daemon started; run `sudo tailscale up` to authenticate.
+**Tailscale:** the Homebrew formula (not the cask), started with `sudo brew services` so `tailscaled` runs as a root daemon at boot; run `sudo tailscale up` to authenticate.
 
 **BlueBubbles keep-alive:** a LaunchAgent (`poke-messages`) pokes Messages.app every 5 minutes to keep it responsive for BlueBubbles.
 
-**Power & updates:** sleep disabled entirely (`pmset`), wake-on-LAN and auto-restart-after-power-loss enabled, and automatic macOS software updates disabled — a silent point release can strip root patches on OCLP-patched hardware and lock out remote access.
+**Power:** sleep disabled entirely (`pmset`), wake-on-LAN and auto-restart-after-power-loss enabled, and restart-after-freeze requested (the script reports whether macOS accepted it). Automatic macOS updates are left on. FileVault must be off and auto-login on for the Mac to recover from a power cut unattended; both are manual steps.
 
-**Health monitoring:** a root LaunchDaemon (`com.laptop.health-check`) runs every 15 minutes, checking SMART status, disk space, swap usage, CPU temperature/fan RPM, UPS power loss (if a UPS is connected), and whether BlueBubbles/Messages.app are up. Every run appends a summary line (plus any failing checks) to `/var/log/laptop-health.log` — log-only for now, no alerting wired up; tail or grep it when checking in.
+**Health monitoring:** a root LaunchDaemon (`com.laptop.health-check`) runs every 15 minutes, checking disk space, swap usage, UPS power loss (if a UPS is connected), and whether BlueBubbles/Messages.app are up. Every run appends a summary line (plus any failing checks) to `/var/log/laptop-health.log` — log-only for now, no alerting wired up; tail or grep it when checking in.
 
 Sets zsh as the default shell and applies macOS defaults optimized for autonomous/headless operation.
 
-Writes a `TODO.md` to the working directory with live status checks for each manual step.
+Writes a `TODO.md` to the home directory with live status checks for each manual step.
 
 #### Mac — Headless Devbox (Apple Silicon)
 
@@ -318,6 +318,17 @@ View the most recent runs with:
 ```sh
 column -t -s "$(printf '\t')" ~/.laptop/runs.log | tail
 ```
+
+Per-run logs (mac-bluebubbles)
+------------------------------
+
+`mac-bluebubbles` also records a full log of each run in
+`~/.laptop/logs/mac-bluebubbles-<timestamp>.log` (mode 600, newest 20 kept;
+override the directory with `LAPTOP_LOG_DIR`). The log holds everything the
+script printed plus a line-numbered trace of every command it ran. The trace
+stays out of the terminal unless you set `LAPTOP_DEBUG=1`. When a run fails, the
+script prints the log path and the last commands it ran. Logs are not
+committed; copy one out of the box to share it.
 
 Contributing
 ------------
