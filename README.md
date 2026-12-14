@@ -14,6 +14,7 @@ Support For:
 
 * macOS (Apple Silicon) — `mac-agentic`
 * macOS (Apple Silicon or Intel x86_64) — `mac-bluebubbles`
+* macOS (Apple Silicon) — `mac-claude`
 * macOS (Apple Silicon) — `mac-headless`
 * macOS (Intel x86_64) — `mac-x86_64`
 * Ubuntu 26.04 LTS (amd64) — `ubuntu`
@@ -44,6 +45,14 @@ Sets up a Mac as an iMessage bridge via BlueBubbles, which exposes Messages.app 
 
 ```sh
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-bluebubbles' | sh
+```
+
+#### Mac — Dedicated Claude Box (Apple Silicon)
+
+A Mac mini handed over to Claude Code: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs Claude Code, sets up a `~/claude-workspace`, a persistent `claude` tmux session, and a machine briefing in `~/.claude/CLAUDE.md`. Claude Code permission prompts are skipped by default (nobody is there to approve them); set `LAPTOP_CLAUDE_PROMPTS=1` to keep them. Set `LAPTOP_CLAUDE_SUDO=1` for passwordless sudo.
+
+```sh
+curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-claude' | sh
 ```
 
 #### Mac — Headless Devbox (Apple Silicon)
