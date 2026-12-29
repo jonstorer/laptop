@@ -14,7 +14,7 @@ Support For:
 
 * macOS (Apple Silicon) — `mac-agentic`
 * macOS (Apple Silicon or Intel x86_64) — `mac-bluebubbles`
-* macOS (Apple Silicon) — `mac-headless`
+* macOS (Apple Silicon) — `mac-claude`
 * macOS (Intel x86_64) — `mac-x86_64`
 * Ubuntu 26.04 LTS (amd64) — `ubuntu`
 * Ubuntu (via WSL2 on Windows) — `ubuntu-wsl`
@@ -46,12 +46,12 @@ Sets up a Mac as an iMessage bridge via BlueBubbles, which exposes Messages.app 
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-bluebubbles' | sh
 ```
 
-#### Mac — Headless Devbox (Apple Silicon)
+#### Mac — Dedicated Claude Box (Apple Silicon)
 
-Sets up a MacBook Pro to run lid-closed, screen-off, as a Claude Code automation box: MCP-connected agent work (e.g. Jira cleanup) now, general dev work later. Reachable via SSH, Screen Sharing, and Tailscale.
+A Mac mini handed over to Claude Code: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs Claude Code, sets up a `~/claude-workspace`, a persistent `claude` tmux session, and a machine briefing in `~/.claude/CLAUDE.md`. Claude Code permission prompts are skipped by default (nobody is there to approve them); set `LAPTOP_CLAUDE_PROMPTS=1` to keep them. Work arrives through a SQLite queue (`claude-enqueue`): items dedupe, order by priority, can be delayed and retry on their own, and a launchd job starts Claude only when something is due, so nothing polls through Claude. Also installs an `imessage-send` helper, the Bitwarden CLI, and an optional daily backup of notes, config and logs to a private git remote (`LAPTOP_CLAUDE_BACKUP_REMOTE`).
 
 ```sh
-curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-headless' | sh
+curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-claude' | sh
 ```
 
 #### Mac — Intel (x86_64)
@@ -178,27 +178,27 @@ Sets zsh as the default shell and applies macOS defaults optimized for autonomou
 
 Writes a `TODO.md` to the working directory with live status checks for each manual step.
 
-#### Mac — Headless Devbox (Apple Silicon)
+#### Mac — Dedicated Claude Box (Apple Silicon)
 
 Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
-**Casks:** claude-code, google-chrome, alfred, iterm2, rectangle, textmate
+**Apps and tools:** Google Chrome; gh, git, mise, uv, ripgrep, fd, shellcheck, jq, yq, cliclick, curl, wget, tmux, htop, tailscale, the Bitwarden CLI. Claude Code comes from its native installer. Node.js (LTS) and Python come from [mise](https://mise.jdx.dev) as global fallbacks.
 
-**CLI tools:** curl, forego, git, gnupg, openssl, shellcheck, jq, yq, htop, the_silver_searcher, tmate, tmux, vim, wget, zsh, gh, mise, tailscale
+**Claude's home:** `~/claude-workspace`, `~/.claude/settings.json` (permission prompts skipped unless `LAPTOP_CLAUDE_PROMPTS=1`), and `~/.claude/CLAUDE.md`, a briefing on the machine. Existing files are never overwritten. A LaunchAgent keeps a `claude` tmux session running from login.
 
-**Node.js:** [mise](https://mise.jdx.dev) sets a global LTS default; per-repo pinned versions (`mise.toml`/`.nvmrc`) take over automatically when you `cd` in.
+**Queue:** `claude-enqueue` adds work to a SQLite queue in `~/claude-workspace/.queue`. A launchd job checks it every minute with plain SQL and starts `claude -p` only when items are due (batched, with retries). Log: `~/.laptop/logs/dispatch.log`.
 
-**SSH:** attempts to enable Remote Login via `systemsetup`; macOS requires Full Disk Access for the terminal running the script to actually allow this, so it's also a live-checked manual step in `TODO.md` if it doesn't take.
+**iMessage:** `imessage-send <handle> <text>` texts the owner through Messages.app, which a LaunchAgent pokes every 5 minutes.
 
-**Screen Sharing:** enabled for remote desktop — the fallback for interactive steps (browser OAuth for Claude/MCP login, or just working on the box directly with Alfred/iTerm2/Rectangle/TextMate) since the box has no physical display.
+**Backup:** with `LAPTOP_CLAUDE_BACKUP_REMOTE` set to a private git remote, a daily job at 03:00 pushes notes, config and logs.
 
-**Tailscale:** installed and daemon started; run `sudo tailscale up` to authenticate.
+**Remote access:** SSH and Screen Sharing enabled, Tailscale installed and authenticated last, so the rest finishes before the browser login.
 
-**Power management:** `pmset` tuned for unattended operation — `disablesleep` keeps the system awake independent of the display (which stays off with the lid closed), plus wake-on-network-access and auto-restart-after-power-failure.
+**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes logging disk, swap, UPS power and tmux to `/var/log/laptop-health.log`.
 
-Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults (no confirmation dialogs, no iCloud doc sync).
+Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults.
 
-Writes a `TODO.md` to `$HOME` with live status checks for each manual step (Claude auth, Atlassian MCP, Tailscale auth, git identity, gh auth).
+Writes a `TODO.md` to `$HOME` with live status checks for each manual step (FileVault, auto-login, Tailscale ACL, the box's own Apple ID, Bitwarden, OpenRouter limit, permissions, backups).
 
 #### Mac — Intel (x86_64)
 
