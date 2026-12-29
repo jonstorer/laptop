@@ -23,6 +23,12 @@ No ticket covers this.
   - Homebrew, Chrome, the Bitwarden CLI, mise with Node LTS
   - Tailscale
   - a `~/TODO.md` of manual steps with live status, and the run summary
+- Rebuild support: `mac-openclaw` reinstalls what the mini runs besides OpenClaw, so a dead box is rebuilt by rerunning it:
+  - the Homebrew formulae `bitwarden-cli`, `cliclick`, `curl`, `fd`, `gh`, `git`, `htop`, `jq`, `mise`, `ripgrep`, `shellcheck`, `tailscale`, `tmux`, `uv`, `wget` and `yq`, and the `google-chrome` cask
+  - the Claude desktop app and Claude Duet as login items, by cask when one exists and as a TODO.md item with live status otherwise
+  - the Claude Code CLI from the native installer, with `~/.claude/settings.json` (model, theme, bypass-permissions mode and its prompt skip, push notifications)
+  - logins and tokens (Claude, `gh`, `bw`, Tailscale) stay manual TODO.md items
+  - `ps5-responder` and the rest of `~/claude-workspace` are not restored
 - OpenClaw parts of `mac-openclaw` (new):
   - installs OpenClaw with the official installer in non-interactive mode (no onboarding, no prompts)
   - seeds `AGENTS.md` in the OpenClaw workspace
@@ -43,7 +49,8 @@ All on the mini. At most 3 rounds of fix-and-rerun; stop and report if round 3 s
 3. A Telegram message to the bot gets a reply, and a cron or heartbeat job sends a message unprompted.
 4. Asked to use Jev to pick between two options, the agent calls the skill and gets a choice back. The OpenRouter activity page shows the call.
 5. `/var/log/laptop-health.log` gets a line within 15 minutes with `alerts=none` with the gateway up, and an alert with it stopped.
-6. CI shellcheck passes on `mac-openclaw`, and `grep -rn mac-claude` finds nothing outside git history.
+6. On a mini with the rebuild items removed (`brew uninstall` of one formula, `~/.claude/settings.json` deleted), `sh mac-openclaw` restores them.
+7. CI shellcheck passes on `mac-openclaw`, and `grep -rn mac-claude` finds nothing outside git history.
 
 ## Open questions
 
