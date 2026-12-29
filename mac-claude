@@ -2,9 +2,10 @@
 
 # Welcome to the mac-claude machine script!
 # Sets up an Apple Silicon Mac mini as a dedicated, unattended Claude box:
-# Claude Code installed and pre-configured for autonomous work, a persistent
-# tmux session it lives in, a clean workspace, and a machine briefing in
-# ~/.claude/CLAUDE.md. Reached over SSH, Screen Sharing and Tailscale; stays
+# Claude Code installed and pre-configured for autonomous work, always running
+# in a tmux session (with Remote Control) that restarts itself, a second
+# session serving Remote Control so new sessions can be started from the
+# Claude app, a clean workspace, and a machine briefing in ~/.claude/CLAUDE.md. Reached over SSH, Screen Sharing and Tailscale; stays
 # awake and recovers from power cuts on its own.
 # Claude Code permission prompts are skipped by default, because nobody is at
 # the keyboard to approve them. Set LAPTOP_CLAUDE_PROMPTS=1 to keep them.
@@ -220,8 +221,8 @@ fi
 
 # Runs as root every 15 minutes and checks the things most likely to precede
 # an unattended failure: a full disk, heavy swapping, lost AC power (if a UPS
-# is connected and macOS recognizes it), and whether the claude tmux session
-# is still up. Every run appends one summary line to the log for
+# is connected and macOS recognizes it), and whether the claude and claude-rc
+# tmux sessions are up with a claude process running inside each. Every run appends one summary line to the log for
 # trend-watching -- no push/text/email wiring for now, just
 # `tail -f /var/log/laptop-health.log` (or grep it) when checking in.
 HEALTH_SCRIPT="$HOME/Scripts/health-check.sh"
@@ -229,6 +230,8 @@ mkdir -p "$HOME/Scripts"
 cat > "$HEALTH_SCRIPT" <<'HEALTHSH'
 #!/bin/zsh
 
+BOX_USER="__BOX_USER__"
+BOX_HOME="__BOX_HOME__"
 LOG="/var/log/laptop-health.log"
 
 alerts=""
@@ -255,13 +258,44 @@ case "$batt_line" in
   *"UPS Power"*) add_alert "Power: running on UPS battery, AC power lost" ;;
 esac
 
-# Service liveness
-pgrep -x tmux > /dev/null 2>&1 || add_alert "tmux (Claude session host) is not running"
+# Service liveness -- the sessions live in the box user's login session, and a
+# claude process only counts if it runs inside its tmux session (a leftover
+# from a killed tmux server doesn't).
+tmux_as_user() { sudo -u "$BOX_USER" /opt/homebrew/bin/tmux "$@"; }
+claude_in_session() {
+  local panepid pid q _
+  panepid=$(tmux_as_user list-panes -t "=$1:" -F '#{pane_pid}' 2>/dev/null | head -1)
+  [ -n "$panepid" ] || return 1
+  for pid in $(pgrep -f -- "$2"); do
+    q=$pid
+    for _ in 1 2 3 4; do
+      [ "$q" = "$panepid" ] && return 0
+      q=$(ps -o ppid= -p "$q" 2>/dev/null | tr -d ' ')
+      [ -n "$q" ] || break
+    done
+  done
+  return 1
+}
+
+console_user=$(stat -f %Su /dev/console 2>/dev/null)
+if [ "$console_user" != "$BOX_USER" ]; then
+  add_alert "Nobody is logged in as $BOX_USER (auto-login off?): the Claude sessions can't run"
+else
+  tmux_as_user has-session -t "=claude" 2>/dev/null || add_alert "tmux session claude is missing"
+  tmux_as_user has-session -t "=claude-rc" 2>/dev/null || add_alert "tmux session claude-rc is missing"
+  box_id=$(cat "$BOX_HOME/.config/claude-box/session-id" 2>/dev/null)
+  if [ -z "$box_id" ] || ! claude_in_session claude "$box_id"; then
+    add_alert "claude is not running in the claude session"
+  fi
+  claude_in_session claude-rc "claude-box-rc" || add_alert "claude remote-control is not running in the claude-rc session"
+fi
 
 printf '%s\tdisk=%s%%\tswap=%sMB\talerts=%s\t%s\n' \
   "$(date '+%Y-%m-%dT%H:%M:%S%z')" "${disk_pct:-?}" "${swap_used:-0}" \
   "$alert_count" "${alerts:-none}" >> "$LOG"
 HEALTHSH
+sed -e "s|__BOX_USER__|$USER|" -e "s|__BOX_HOME__|$HOME|" "$HEALTH_SCRIPT" > "$HEALTH_SCRIPT.tmp" \
+  && mv "$HEALTH_SCRIPT.tmp" "$HEALTH_SCRIPT"
 chmod +x "$HEALTH_SCRIPT"
 
 HEALTH_PLIST="/Library/LaunchDaemons/com.laptop.health-check.plist"
@@ -406,8 +440,14 @@ use. It is unattended and headless: no one is at the keyboard, so don't wait
 for interactive prompts, and prefer non-interactive flags.
 
 - Work in `~/claude-workspace`; put one project per subdirectory.
-- Your session lives in tmux (`tmux attach -t claude`). Long jobs should run
-  inside tmux or as launchd jobs so they survive a dropped SSH connection.
+- You run in the tmux session `claude` (`tmux attach -t claude`) with Remote
+  Control on, resuming one fixed conversation (its id is in
+  `~/.config/claude-box/session-id`). A supervisor restarts you within a
+  minute if you exit or crash, so quitting is a restart, not a stop. A second
+  session, `claude-rc`, serves Remote Control so the owner can start new
+  sessions from the Claude app. Restart logs: `~/.laptop/logs/claude.log` and
+  `claude-rc.log`. Long jobs should run inside tmux or as launchd jobs so they
+  survive a dropped SSH connection.
 - Tools: Homebrew (`brew`), mise (Node LTS, Python), uv, gh, jq, yq, ripgrep,
   fd, cliclick, Google Chrome, Bitwarden CLI (`bw`, view-only; passwords and
   the OpenRouter key live there, never in files).
@@ -428,14 +468,178 @@ for interactive prompts, and prefer non-interactive flags.
   they are the owner's only way back in.
 - Keep notes about what you set up and why in `~/claude-workspace/NOTES.md`.
 BRIEF
+elif ! grep -q claude-rc "$BRIEFING"; then
+  echo "Note: $BRIEFING predates the always-on sessions and is left as is. See TODO.md to refresh it."
 fi
 
 ###############################################################################
-# claude-session -- a tmux session that exists from login onward             #
+# claude + claude-rc -- always-on tmux sessions, restarted when they die      #
 ###############################################################################
 
-# Gives Claude (and you, via `tmux attach -t claude`) a persistent shell that
-# survives SSH disconnects and is recreated after every reboot/auto-login.
+# Two tmux sessions, each running a supervisor loop that keeps one Claude Code
+# process alive and logs every restart (with its exit code) to
+# ~/.laptop/logs/<session>.log:
+#   claude     interactive Claude Code with Remote Control, resuming one fixed
+#              conversation (its UUID is in ~/.config/claude-box/session-id) so
+#              `claude -p` runs from the dispatcher can never be picked up by
+#              mistake. A saved conversation is resumed; with none on disk a new
+#              one is started under the same UUID.
+#   claude-rc  `claude remote-control` in server mode, so new sessions can be
+#              started from the Claude iOS app and claude.ai/code. Sessions it
+#              spawns are independent and are not restarted.
+# Restarts back off 5s, 10s, 20s, 40s, then 60s while a run keeps failing, and
+# reset after a run that lasted 5 minutes. A launchd job re-creates a missing
+# tmux session (killed server, reboot after auto-login) within a minute, and
+# replaces an old plain-shell session. A second supervisor, or a claude that
+# is already running for the same conversation, is never started.
+#
+# --spawn same-dir: ~/claude-workspace holds several projects and isn't a git
+# repository, so worktree mode (one git worktree per session) has nothing to
+# branch from. Spawned sessions share the directory and each works in its own
+# project subdirectory. --capacity 4: the default of 32 concurrent sessions is
+# far more than 16GB can hold.
+SUPERVISE_SCRIPT="$HOME/Scripts/claude-supervise.sh"
+mkdir -p "$HOME/Scripts" "$HOME/.laptop/logs" "$HOME/.laptop/run" "$HOME/.config/claude-box"
+cat > "$SUPERVISE_SCRIPT" <<'SUPERVISESH'
+#!/bin/zsh
+# usage: claude-supervise.sh <claude|claude-rc>
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+setopt null_glob
+
+NAME="$1"
+WS="$HOME/claude-workspace"
+CONF="$HOME/.config/claude-box"
+LOG="$HOME/.laptop/logs/$NAME.log"
+LOCK="$HOME/.laptop/run/$NAME.lock"
+mkdir -p "$CONF" "$HOME/.laptop/logs" "$HOME/.laptop/run"
+
+case "$NAME" in
+  claude|claude-rc) ;;
+  *) echo "usage: claude-supervise.sh <claude|claude-rc>" >&2; exit 2 ;;
+esac
+
+log() { printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$NAME" "$*" >> "$LOG"; }
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+  other="$(cat "$LOCK/pid" 2>/dev/null)"
+  if [ -n "$other" ] && [ "$other" != "$$" ] && kill -0 "$other" 2>/dev/null; then
+    log "supervisor already running (pid $other); exiting"
+    exit 0
+  fi
+  rm -rf "$LOCK"
+  mkdir "$LOCK" || exit 1
+fi
+echo $$ > "$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+trap 'exit 0' HUP TERM
+
+session_id() {
+  local f="$CONF/session-id" id
+  id="$(cat "$f" 2>/dev/null)"
+  if ! printf '%s' "$id" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+    id="$(uuidgen | tr 'A-Z' 'a-z')"
+    printf '%s\n' "$id" > "$f"
+  fi
+  printf '%s' "$id"
+}
+
+permission_mode() {
+  local m
+  m="$(jq -r '.permissions.defaultMode // empty' "$HOME/.claude/settings.json" 2>/dev/null)"
+  case "$m" in
+    acceptEdits|auto|bypassPermissions|default|dontAsk|plan) printf '%s' "$m" ;;
+  esac
+}
+
+delay=5
+while true; do
+  case "$NAME" in
+    claude)
+      id="$(session_id)"
+      pattern="$id"
+      transcripts=("$HOME"/.claude/projects/*/"$id".jsonl)
+      if (( $#transcripts )); then
+        mode=resume
+        cmd=(claude --resume "$id" --remote-control claude-box)
+      else
+        mode=new
+        cmd=(claude --session-id "$id" --remote-control claude-box)
+      fi
+      ;;
+    claude-rc)
+      mode=server
+      pattern="claude-box-rc"
+      cmd=(claude remote-control --name claude-box-rc --spawn same-dir --capacity 4)
+      pm="$(permission_mode)"
+      [ -n "$pm" ] && cmd+=(--permission-mode "$pm")
+      ;;
+  esac
+
+  if pgrep -f -- "$pattern" > /dev/null 2>&1; then
+    log "already running elsewhere; not starting a second one; retry in ${delay}s"
+    sleep "$delay"
+    delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+    continue
+  fi
+
+  if [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    tail -n 2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+  fi
+
+  cd "$WS" || { log "cannot cd to $WS; retry in ${delay}s"; sleep "$delay"; continue; }
+  start=$(date +%s)
+  log "start mode=$mode cmd=${cmd[*]}"
+  "${cmd[@]}"
+  rc=$?
+  ran=$(( $(date +%s) - start ))
+  [ "$ran" -ge 300 ] && delay=5
+  log "exit code=$rc ran=${ran}s restart_in=${delay}s"
+  sleep "$delay"
+  delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+done
+SUPERVISESH
+chmod +x "$SUPERVISE_SCRIPT"
+
+ENSURE_SCRIPT="$HOME/Scripts/claude-ensure-sessions.sh"
+cat > "$ENSURE_SCRIPT" <<'ENSURESH'
+#!/bin/zsh
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+WS="$HOME/claude-workspace"
+SUPERVISE="$HOME/Scripts/claude-supervise.sh"
+LOG="$HOME/.laptop/logs/claude-sessions.log"
+mkdir -p "$HOME/.laptop/logs"
+log() { printf '%s\t%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG"; }
+
+for name in claude claude-rc; do
+  if tmux has-session -t "=$name" 2>/dev/null; then
+    start_cmd="$(tmux list-panes -t "=$name:" -F '#{pane_start_command}' 2>/dev/null | head -1)"
+    case "$start_cmd" in
+      *claude-supervise.sh*) continue ;;
+    esac
+    log "replacing session $name: not running the supervisor"
+    tmux kill-session -t "=$name"
+  fi
+  # No session means any supervisor still running for it is a leftover from a
+  # killed tmux server (its HUP handler waits for claude to exit first). Stop
+  # it and its claude so the new session is the only one.
+  stale="$(pgrep -f -- "^[^ ]*zsh [^ ]*claude-supervise\\.sh $name\$")"
+  if [ -n "$stale" ]; then
+    log "stopping leftover supervisor for $name: $(echo $stale)"
+    for sp in ${(f)stale}; do pkill -TERM -P "$sp"; kill -TERM "$sp"; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      pgrep -f -- "^[^ ]*zsh [^ ]*claude-supervise\\.sh $name\$" > /dev/null || break
+      sleep 1
+    done
+    for sp in ${(f)stale}; do pkill -KILL -P "$sp"; kill -KILL "$sp" 2>/dev/null; done
+    rm -rf "$HOME/.laptop/run/$name.lock"
+  fi
+  if tmux new-session -d -s "$name" -c "$WS" "$SUPERVISE $name"; then
+    log "created session $name"
+  fi
+done
+ENSURESH
+chmod +x "$ENSURE_SCRIPT"
+
 SESSION_PLIST="$HOME/Library/LaunchAgents/com.user.claude-session.plist"
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$SESSION_PLIST" <<PLIST
@@ -447,11 +651,12 @@ cat > "$SESSION_PLIST" <<PLIST
     <string>com.user.claude-session</string>
     <key>RunAtLoad</key>
     <true/>
+    <key>StartInterval</key>
+    <integer>60</integer>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/zsh</string>
-        <string>-lc</string>
-        <string>/opt/homebrew/bin/tmux has-session -t claude 2&gt;/dev/null || /opt/homebrew/bin/tmux new-session -d -s claude -c $WORKSPACE</string>
+        <string>$ENSURE_SCRIPT</string>
     </array>
 </dict>
 </plist>
@@ -774,7 +979,10 @@ _TS=$(_ok "$_TS_CHECK")
 _CLAUDE=$(_ok "claude auth status")
 _GIT=$(_ok "git config --global user.name | grep -q . && git config --global user.email | grep -q .")
 _GH=$(_ok "gh auth status")
-_TMUX=$(_ok "tmux has-session -t claude")
+_BOX_ID="$(cat "$HOME/.config/claude-box/session-id" 2>/dev/null)"
+_TMUX=$(_ok "tmux has-session -t =claude && [ -n '$_BOX_ID' ] && pgrep -f -- '$_BOX_ID'")
+_TMUXRC=$(_ok "tmux has-session -t =claude-rc && pgrep -f claude-box-rc")
+_BRIEFING=$(_ok "grep -q claude-rc $BRIEFING")
 _BW=$(_ok "bw login --check")
 _OWNER=$(_ok "test -s $HOME/.config/claude-box/owner")
 _BACKUP=$(_ok "test -s $HOME/.config/claude-box/backup-remote")
@@ -795,8 +1003,11 @@ _Last updated: $_GENERATED — rerun mac-claude to refresh status._
 - [ ] Tailscale ACL: tag this machine and allow your devices to reach it (SSH, Screen Sharing) but allow it to reach nothing else on the tailnet
 - [ ] Copy your SSH key here: from your main machine, \`ssh-copy-id $USER@<tailscale-ip>\`. Connect without \`-A\` (agent forwarding), so your keys are never usable from this machine
 - [ ] Give this machine its own SSH key for GitHub (\`ssh-keygen -t ed25519\`, add the public key to the dedicated GitHub account)
-- [$_CLAUDE] Authenticate Claude CLI: \`claude\` (needs an interactive TTY -- SSH or Screen Sharing)
-- [$_TMUX] The \`claude\` tmux session is running (\`tmux attach -t claude\`). Starts at login; log in once if it's unchecked
+- [$_CLAUDE] Authenticate Claude CLI: \`claude\` then \`/login\` with your claude.ai subscription (needs an interactive TTY -- SSH or Screen Sharing). Remote Control does not work with an API key, \`claude setup-token\` or \`CLAUDE_CODE_OAUTH_TOKEN\`; on Team or Enterprise an owner must enable Remote Control in admin settings
+- [$_TMUX] Claude is running in the \`claude\` tmux session (\`tmux attach -t claude\`). It starts after auto-login and restarts itself; this stays unchecked until you are logged in to Claude
+- [ ] First run of the \`claude\` session, once: attach (\`tmux attach -t claude\`), accept the workspace trust prompt for ~/claude-workspace and, if asked, confirm Remote Control. Detach with Ctrl-b d. Until you do, the session waits on the prompt and can't be reached remotely
+- [$_TMUXRC] Claude Remote Control server is running in the \`claude-rc\` tmux session. First run, once: \`tmux attach -t claude-rc\`, answer \`y\` to the workspace trust and \`Enable Remote Control?\` prompts, then detach with Ctrl-b d. New sessions started from the Claude iOS app or claude.ai/code then run in ~/claude-workspace (at most 4 at once)
+- [$_BRIEFING] The machine briefing in ~/.claude/CLAUDE.md describes the always-on sessions. This script never overwrites an existing briefing; to refresh an older one run \`mv ~/.claude/CLAUDE.md ~/.claude/CLAUDE.md.old\` and re-run mac-claude, then copy any of your own lines back
 - [$_GIT] Set git identity -- ideally a dedicated one for Claude: \`git config --global user.name "Name" && git config --global user.email "you@example.com"\`
 - [$_GH] Authenticate GitHub CLI: \`gh auth login\`. Use a dedicated account or a fine-grained token scoped to only the repos Claude should touch
 - [ ] Full Disk Access (System Settings → Privacy & Security) for \`/usr/libexec/sshd-keygen-wrapper\` so Claude can read protected folders over SSH
@@ -827,15 +1038,19 @@ echo ""
 echo "Local IP:         $LOCAL_IP"
 echo "SSH:              ssh $USER@$LOCAL_IP"
 echo "Screen Sharing:   vnc://$LOCAL_IP"
-echo "Claude session:   ssh in, then: tmux attach -t claude"
+echo "Claude session:   ssh in, then: tmux attach -t claude (Ctrl-b d to leave it running)"
+echo "Remote server:    tmux attach -t claude-rc"
 echo ""
 echo "Status:"
 echo "  [$_SSH] SSH listening (port 22)"
 echo "  [$_VNC] Screen Sharing listening (port 5900)"
 echo "  [$_TS] Tailscale authenticated and running"
 echo "  [$_CLAUDE] Claude Code authenticated"
+echo "  [$_TMUX] Claude running in tmux session claude"
+echo "  [$_TMUXRC] Claude Remote Control server running in tmux session claude-rc"
+echo "  [$_BRIEFING] ~/.claude/CLAUDE.md describes the always-on sessions"
 echo ""
-case "$_SSH$_VNC$_TS$_CLAUDE" in
+case "$_SSH$_VNC$_TS$_CLAUDE$_TMUX$_TMUXRC$_BRIEFING" in
   *" "*) echo "Anything unchecked above: see the matching item in $TODO_FILE."; echo "" ;;
 esac
 echo "Health checks: every 15 min via LaunchDaemon (com.laptop.health-check)."
