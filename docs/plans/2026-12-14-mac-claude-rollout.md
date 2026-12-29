@@ -13,7 +13,7 @@ No ticket covers this.
   - A daily git backup of notes, config and logs, enabled by `LAPTOP_CLAUDE_BACKUP_REMOTE`.
   - A `~/TODO.md` of manual steps with live status.
 - Delete `mac-headless` and `mac-agent-box`.
-- `README.md`: add the `mac-claude` entry; remove the `mac-headless` entries (support list, install block, "What it sets up" section).
+- `README.md`: add the `mac-claude` entries (support list, install block, "What it sets up" section); remove the `mac-headless` ones.
 - `.github/workflows/shellcheck.yml`: replace `mac-headless` with `mac-claude`.
 - Known guesses to settle on the mini:
   - The `defaultMode: bypassPermissions` and `skipDangerousModePermissionPrompt` keys in `settings.json`.
