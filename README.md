@@ -48,7 +48,7 @@ curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonsto
 
 #### Mac — Dedicated Claude Box (Apple Silicon)
 
-A Mac mini handed over to Claude Code: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs Claude Code, sets up a `~/claude-workspace`, a persistent `claude` tmux session, and a machine briefing in `~/.claude/CLAUDE.md`. Claude Code permission prompts are skipped by default (nobody is there to approve them); set `LAPTOP_CLAUDE_PROMPTS=1` to keep them. Work arrives through a SQLite queue (`claude-enqueue`): items dedupe, order by priority, can be delayed and retry on their own, and a launchd job starts Claude only when something is due, so nothing polls through Claude. Also installs an `imessage-send` helper, the Bitwarden CLI, and an optional daily backup of notes, config and logs to a private git remote (`LAPTOP_CLAUDE_BACKUP_REMOTE`).
+A Mac mini handed over to Claude Code: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs Claude Code, sets up a `~/claude-workspace`, an always-on `claude` tmux session (interactive Claude Code with Remote Control, restarted if it dies), a `claude-rc` session serving Remote Control for new sessions, and a machine briefing in `~/.claude/CLAUDE.md`. Claude Code permission prompts are skipped by default (nobody is there to approve them); set `LAPTOP_CLAUDE_PROMPTS=1` to keep them. Work arrives through a SQLite queue (`claude-enqueue`): items dedupe, order by priority, can be delayed and retry on their own, and a launchd job starts Claude only when something is due, so nothing polls through Claude. Also installs an `imessage-send` helper, the Bitwarden CLI, and an optional daily backup of notes, config and logs to a private git remote (`LAPTOP_CLAUDE_BACKUP_REMOTE`).
 
 ```sh
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-claude' | sh
@@ -184,7 +184,13 @@ Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 **Apps and tools:** Google Chrome; gh, git, mise, uv, ripgrep, fd, shellcheck, jq, yq, cliclick, curl, wget, tmux, htop, tailscale, the Bitwarden CLI. Claude Code comes from its native installer. Node.js (LTS) and Python come from [mise](https://mise.jdx.dev) as global fallbacks.
 
-**Claude's home:** `~/claude-workspace`, `~/.claude/settings.json` (permission prompts skipped unless `LAPTOP_CLAUDE_PROMPTS=1`), and `~/.claude/CLAUDE.md`, a briefing on the machine. Existing files are never overwritten. A LaunchAgent keeps a `claude` tmux session running from login.
+**Claude's home:** `~/claude-workspace`, `~/.claude/settings.json` (permission prompts skipped unless `LAPTOP_CLAUDE_PROMPTS=1`), and `~/.claude/CLAUDE.md`, a briefing on the machine. Existing files are never overwritten. 
+
+**Always-on sessions:** two tmux sessions, each running a supervisor that restarts Claude with backoff (5s doubling to 60s, reset after a 5-minute run) and logs every restart with its exit code to `~/.laptop/logs/<session>.log`.
+- `claude`: interactive Claude Code with Remote Control, started with `--resume` on one fixed conversation (the UUID in `~/.config/claude-box/session-id`, so the dispatcher's `claude -p` runs are never picked up). With no saved conversation it starts a new one under the same UUID.
+- `claude-rc`: `claude remote-control --spawn same-dir --capacity 4 --continue`, so new sessions can be started from the Claude iOS app and claude.ai/code. `same-dir` because `~/claude-workspace` holds several projects and isn't a git repo, which rules out `worktree`; capacity is 4 because the default of 32 is far beyond a 16GB Mac. `--continue` reattaches to the sessions the server last recorded (the CLI allows about 4 hours); if it fails within 15 seconds the server starts again without it.
+
+A launchd job re-creates a missing session within a minute (killed tmux server, reboot after auto-login) and replaces an older plain-shell `claude` session. The health check alerts if a session is missing or no `claude` runs inside it. Re-running the script upgrades an existing machine; an existing `~/.claude/CLAUDE.md` is never overwritten, and `TODO.md` shows how to refresh it. Remote Control needs a claude.ai login (not an API key or `claude setup-token`), and each session needs one first attach to answer its trust and Remote Control prompts.
 
 **Queue:** `claude-enqueue` adds work to a SQLite queue in `~/claude-workspace/.queue`. A launchd job checks it every minute with plain SQL and starts `claude -p` only when items are due (batched, with retries). Log: `~/.laptop/logs/dispatch.log`.
 
@@ -194,7 +200,7 @@ Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 **Remote access:** SSH and Screen Sharing enabled, Tailscale installed and authenticated last, so the rest finishes before the browser login.
 
-**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes logging disk, swap, UPS power and tmux to `/var/log/laptop-health.log`.
+**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes logging disk, swap, UPS power and the Claude sessions to `/var/log/laptop-health.log`.
 
 Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults.
 
