@@ -6,14 +6,13 @@ No ticket covers this.
 
 ## Design
 
-- **Host:** an Apple Silicon Mac mini, separate from the one `mac-bluebubbles` sets up.
+- **Host:** an Apple Silicon Mac mini, separate from the one `mac-bluebubbles` sets up. It has already run `mac-claude`, and `mac-openclaw` runs over that state; a machine reset is a fallback if the cleanup below proves insufficient.
 - **Agent runtime:** OpenClaw's gateway runs as a launchd daemon. Chat channels, cron and heartbeats come from OpenClaw, so the box has no tmux supervisors, Remote Control or job queue.
 - **Briefing:** the OpenClaw workspace holds an `AGENTS.md` that describes the machine and tells the agent to act without checking in first.
 - **Channel:** Telegram. It needs a bot token from BotFather and no Apple ID on the box. iMessage is not set up.
 - **Models:**
   - The main agent is Claude, signed in during `openclaw onboard`. If a subscription login is refused, onboarding takes an Anthropic API key or an OpenRouter key instead, with no script change.
   - Jev 1.16 (OpenRouter `typesafe/jev-1.16`) is a decision and classification model, not a chat model, so it cannot be the main model. It is a skill the agent calls for fast, cheap choices (routing, classifying). It needs an OpenRouter key, which also gives access to other cheap models.
-- **CAPTCHAs and bot walls:** the agent does not solve CAPTCHAs or automate sites that block bots. When a page shows one, it stops, sends a Telegram message saying where it is stuck, and waits. The owner solves it over Screen Sharing and the agent carries on. Where a site offers an API, the agent uses that. `AGENTS.md` states this rule.
 
 ## What changes
 
@@ -29,6 +28,12 @@ No ticket covers this.
   - seeds `AGENTS.md` in the OpenClaw workspace
   - installs the Jev skill: a small script plus a `SKILL.md` that call the OpenRouter chat-completions endpoint with `typesafe/jev-1.16`. The key is read from OpenClaw's config or environment, never from the repo.
   - TODO.md items with live status: `openclaw onboard` with daemon install, Telegram bot token and pairing, OpenRouter key
+- `mac-openclaw` also removes what `mac-claude` left behind, each step skipped when absent:
+  - unloads and deletes the `com.user.claude-session`, `com.user.claude-dispatch`, `com.user.poke-messages` and `com.user.claude-backup` launch agents
+  - kills the `claude` and `claude-rc` tmux sessions
+  - deletes the `~/Scripts/claude-*.sh` session helpers and `~/.local/bin/claude-enqueue` and `imessage-send`
+  - keeps `~/.claude`, `~/claude-workspace`, `~/.config/claude-box` and the Claude CLI, which hold the owner's data and may still be wanted
+  - keeps what the shared parts already manage: the health-check daemon (reloaded with the OpenClaw gateway check), Tailscale, Homebrew packages and power settings
 - Delete `mac-claude` and `docs/plans/2026-12-14-mac-claude-rollout.md`.
 - `README.md`: replace the `mac-claude` support-list entry, install block and "What it sets up" section with `mac-openclaw`.
 - `.github/workflows/shellcheck.yml`: replace `mac-claude` with `mac-openclaw`.
@@ -39,13 +44,12 @@ No ticket covers this.
 
 All on the mini. At most 3 rounds of fix-and-rerun; stop and report if round 3 still fails.
 
-1. `sh mac-openclaw` exits 0 twice in a row. Pass: both runs show `exit=0` in `~/.laptop/runs.log`.
+1. `sh mac-openclaw` exits 0 twice in a row on a mini that has run `mac-claude`. Pass: both runs show `exit=0` in `~/.laptop/runs.log`, and no `claude` or `claude-rc` tmux session or `com.user.claude-*` launch agent remains.
 2. After onboarding, the gateway runs under launchd. It comes back within a minute of being killed, and after a reboot with auto-login on.
 3. A Telegram message to the bot gets a reply, and a cron or heartbeat job sends a message unprompted.
 4. Asked to use Jev to pick between two options, the agent calls the skill and gets a choice back. The OpenRouter activity page shows the call.
-5. A browser task on a page with a CAPTCHA ends in a Telegram handoff message and no attempt to solve it.
-6. `/var/log/laptop-health.log` gets a line within 15 minutes with `alerts=none` with the gateway up, and an alert with it stopped.
-7. CI shellcheck passes on `mac-openclaw`, and `grep -rn mac-claude` finds nothing outside git history.
+5. `/var/log/laptop-health.log` gets a line within 15 minutes with `alerts=none` with the gateway up, and an alert with it stopped.
+6. CI shellcheck passes on `mac-openclaw`, and `grep -rn mac-claude` finds nothing outside git history.
 
 ## Open questions
 
