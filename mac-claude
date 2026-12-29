@@ -6,10 +6,8 @@
 # tmux session it lives in, a clean workspace, and a machine briefing in
 # ~/.claude/CLAUDE.md. Reached over SSH, Screen Sharing and Tailscale; stays
 # awake and recovers from power cuts on its own.
-# Opt-ins (environment variables, all default off unless noted):
-#   LAPTOP_CLAUDE_SUDO=1     passwordless sudo for this user (Claude can admin the box)
-#   LAPTOP_CLAUDE_PROMPTS=1  keep Claude Code's permission prompts (default: skipped,
-#                            because nobody is at the keyboard to approve them)
+# Claude Code permission prompts are skipped by default, because nobody is at
+# the keyboard to approve them. Set LAPTOP_CLAUDE_PROMPTS=1 to keep them.
 # After this script completes, follow the manual steps shown in the summary.
 
 
@@ -430,19 +428,6 @@ for interactive prompts, and prefer non-interactive flags.
   they are the owner's only way back in.
 - Keep notes about what you set up and why in `~/claude-workspace/NOTES.md`.
 BRIEF
-fi
-
-# Opt-in: passwordless sudo for this user, validated before it's installed so
-# a typo can't lock sudo out. (Needs `sudo` to work again after brew -- the
-# password is asked once more here.)
-if [ -n "${LAPTOP_CLAUDE_SUDO:-}" ]; then
-  _sudoers_tmp="$(mktemp)"
-  printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$USER" > "$_sudoers_tmp"
-  if sudo visudo -cf "$_sudoers_tmp" > /dev/null; then
-    sudo install -m 0440 -o root -g wheel "$_sudoers_tmp" /etc/sudoers.d/claude-box
-    echo "Passwordless sudo enabled for $USER."
-  fi
-  rm -f "$_sudoers_tmp"
 fi
 
 ###############################################################################
