@@ -486,7 +486,10 @@ fi
 #              one is started under the same UUID.
 #   claude-rc  `claude remote-control` in server mode, so new sessions can be
 #              started from the Claude iOS app and claude.ai/code. Sessions it
-#              spawns are independent and are not restarted.
+#              spawns are independent. After a restart it starts with
+#              --continue to reattach to the sessions it last recorded (the CLI
+#              only allows that for about 4 hours); if that fails within 15
+#              seconds it starts again without it.
 # Restarts back off 5s, 10s, 20s, 40s, then 60s while a run keeps failing, and
 # reset after a run that lasted 5 minutes. A launchd job re-creates a missing
 # tmux session (killed server, reboot after auto-login) within a minute, and
@@ -552,6 +555,7 @@ permission_mode() {
 }
 
 delay=5
+use_continue=1
 while true; do
   case "$NAME" in
     claude)
@@ -570,6 +574,7 @@ while true; do
       mode=server
       pattern="claude-box-rc"
       cmd=(claude remote-control --name claude-box-rc --spawn same-dir --capacity 4)
+      [ -n "$use_continue" ] && cmd+=(--continue)
       pm="$(permission_mode)"
       [ -n "$pm" ] && cmd+=(--permission-mode "$pm")
       ;;
@@ -594,6 +599,12 @@ while true; do
   ran=$(( $(date +%s) - start ))
   [ "$ran" -ge 300 ] && delay=5
   log "exit code=$rc ran=${ran}s restart_in=${delay}s"
+  if [ "$NAME" = claude-rc ] && [ -n "$use_continue" ] && [ "$rc" -ne 0 ] && [ "$ran" -lt 15 ]; then
+    log "--continue failed; starting without it"
+    use_continue=""
+    continue
+  fi
+  use_continue=1
   sleep "$delay"
   delay=$(( delay * 2 > 60 ? 60 : delay * 2 ))
 done
