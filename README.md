@@ -120,10 +120,10 @@ This installs WSL2, Ubuntu, Chocolatey, and Windows apps. Reboot if prompted.
 **Step 2 – Ubuntu setup** (from inside WSL, e.g. run `wsl` or open Windows Terminal):
 
 ```sh
-LAPTOP_SKIP_DOCKER=1 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/ubuntu-wsl' | sh
+curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/ubuntu-wsl' | LAPTOP_SKIP_DOCKER=1 sh
 ```
 
-The `LAPTOP_SKIP_DOCKER=1` skips Docker installation (Docker Desktop provides it to WSL).
+The `LAPTOP_SKIP_DOCKER=1` skips Docker installation (Docker Desktop provides it to WSL). Set it on `sh`, after the pipe: a variable set before `curl` never reaches the script.
 
 Debugging
 ---------
@@ -211,7 +211,7 @@ Sets zsh as the default shell and applies macOS defaults.
 Headless Ubuntu 26.04 LTS dev box, no desktop session (boots to `multi-user.target`). Three jobs: a dev
 environment reached over SSH, a Node app deploy target, and an optional GitHub Actions self-hosted runner.
 
-**Packages:** build-essential, ca-certificates, curl, git, gnupg, htop, jq, pipx, python3-pip, ripgrep, tmux, trash-cli, vim, wget, yq, zsh (apt)
+**Packages:** build-essential, ca-certificates, curl, git, gnupg, htop, jq, pipx, python3-pip, ripgrep, sqlite3, tmux, trash-cli, vim, wget, yq, zsh (apt)
 
 **GitHub CLI:** via official apt repository
 
@@ -227,7 +227,7 @@ environment reached over SSH, a Node app deploy target, and an optional GitHub A
 
 **Tailscale:** installed and enabled; run `sudo tailscale up` to authenticate
 
-**SSH:** openssh-server enabled and started; generates `~/.ssh/id_ed25519` if not present
+**SSH:** openssh-server enabled and started; generates `~/.ssh/id_ed25519` if not present. The public keys on the repo owner's GitHub account go in a marked block of `~/.ssh/authorized_keys`, replaced on every run, and once the block holds a key, password login over SSH is turned off (drop-in `/etc/ssh/sshd_config.d/10-laptop.conf`).
 
 **GitHub Actions runner (optional):** skipped entirely unless `GITHUB_RUNNER_REPO` is set to `owner/name`, or a runner is already installed from an earlier run. When on: the latest [actions/runner](https://github.com/actions/runner) release for this architecture, unpacked into `~/actions-runner`, registered against that repo and installed as a systemd service (`svc.sh install`/`start`) so it survives a reboot. Outbound to GitHub only — no inbound port. openssh-client is checked too, since jobs that deploy elsewhere `ssh` out from here.
 
@@ -235,17 +235,23 @@ Registration tokens last about an hour, so the script mints its own via `gh api`
 
 **Shell:** zsh
 
-Sets `systemd-timesyncd` running and the default boot target to `multi-user.target`.
+**WiFi and sleep:** on boxes with NetworkManager, WiFi power saving is turned off with a dispatcher script, and a root cron job pings the default gateway every minute and restarts NetworkManager if it doesn't answer (or there is no default route); with both Ethernet and WiFi up only the first gateway is pinged. Boxes without NetworkManager (server installs using netplan) skip both. The sleep, suspend and hibernate targets are masked on every box.
+
+**Logs:** `util-linux-extra` (for `last`) is installed and the user is added to the `systemd-journal` group, so the journal can be read without sudo after the next login.
+
+**Time:** [chrony](https://chrony-project.org/), Ubuntu 26.04's time daemon, is installed and enabled; it replaces `systemd-timesyncd` on a box that still has it.
+
+Sets the default boot target to `multi-user.target`.
 
 Manual steps printed at the end: git identity, `gh auth login`, `claude` auth, `tailscale up`, and — only when a runner is installed but could not register itself — registering it.
 
 #### Ubuntu (WSL2)
 
-General-purpose Ubuntu dev environment for WSL2 on Windows. Installs Docker (CE, compose, buildx) and common development tools: build-essential, gcc, zsh, universal-ctags, git, htop, gh, jq, gnupg, libssl-dev, openssl, openssh-server, silversearcher-ag, shellcheck, tmate, tmux, vim, watch. [mise](https://mise.jdx.dev) with Node.js LTS. Sets zsh as the default shell. Use `LAPTOP_SKIP_DOCKER=1` when Docker Desktop already provides Docker to the WSL guest.
+General-purpose Ubuntu dev environment for WSL2 on Windows. Installs Docker (CE, compose, buildx) and common development tools: build-essential, gcc, zsh, universal-ctags, git, htop, gh, jq, gnupg, libssl-dev, openssl, openssh-server, silversearcher-ag, shellcheck, sqlite3, tmate, tmux, vim, watch. [mise](https://mise.jdx.dev) with Node.js LTS. Sets zsh as the default shell. Use `LAPTOP_SKIP_DOCKER=1` when Docker Desktop already provides Docker to the WSL guest.
 
 #### Raspberry Pi
 
-Same as Ubuntu (WSL2) plus **headless setup**: enables and starts the SSH service and configures iptables rules for port 22 (persisted via netfilter-persistent) so you can access the Pi remotely.
+Same as Ubuntu (WSL2) plus **headless setup**: enables and starts the SSH service, adds the iptables rule for port 22 once (persisted via netfilter-persistent) so you can access the Pi remotely, and installs the public keys on the repo owner's GitHub account in a marked block of `~/.ssh/authorized_keys` (replaced on every run). Once the block holds a key, password login over SSH is turned off.
 
 #### Debian Jumpbox
 
@@ -262,14 +268,16 @@ official install script (`tailscale.com/install.sh`), skipped if already install
 the macOS VM this replaces.
 
 **User:** creates `LAPTOP_SSH_USER` (default `jumpbox`) with `useradd -m` if it doesn't exist yet, adds it
-to the `sudo` group, and drops a NOPASSWD sudoers.d entry for that group (validated with `visudo -cf`
-before being trusted) since the account has no password.
+to the `sudo` group, and drops a NOPASSWD sudoers.d entry for that user only (validated with `visudo -cf`
+in a temp file before it is installed) since the account has no password.
 
-**SSH keys:** creates `~<user>/.ssh/authorized_keys` (mode 600) if it doesn't exist, seeded with
-jonathon's public key; an existing file is never overwritten.
+**SSH keys:** creates `~<user>/.ssh/authorized_keys` (mode 600) if it doesn't exist and puts the public
+keys on the repo owner's GitHub account in a marked block, replaced on every run, so a key removed on
+GitHub is removed here. Lines added by hand outside the block stay.
 
-**SSH hardening:** disables password auth (pubkey only, no root login) unconditionally via a drop-in at
-`/etc/ssh/sshd_config.d/99-jumpbox.conf`.
+**SSH hardening:** once the block holds a key, disables password auth (pubkey only, no root login) via a
+drop-in at `/etc/ssh/sshd_config.d/10-jumpbox.conf`. If no key could be downloaded, password login is left
+on and the script says so.
 
 **Tailscale:** installed and enabled. If not already authenticated, the script runs `tailscale up`
 interactively — Tailscale has no username/password login, so this prints a URL for browser-based SSO and
@@ -280,7 +288,7 @@ waits for you to complete it there. Once authenticated, it prints the Tailscale 
 
 **Step 1** sets up [WSL2](https://learn.microsoft.com/en-us/windows/wsl/) with Ubuntu, [Chocolatey](https://chocolatey.org/), and Windows apps: git, vscode, docker-desktop, googlechrome, slack, powershell. **Requires Administrator**; reboot if prompted.
 
-**Step 2** runs the `ubuntu-wsl` script inside WSL (see Install section above). Use `LAPTOP_SKIP_DOCKER=1` — Docker Desktop provides Docker to WSL. After both steps you get a general dev environment (mise, Node.js LTS, zsh, tmux, etc.).
+**Step 2** runs the `ubuntu-wsl` script inside WSL (see Install section above). Pipe it into `LAPTOP_SKIP_DOCKER=1 sh` — Docker Desktop provides Docker to WSL. After both steps you get a general dev environment (mise, Node.js LTS, zsh, tmux, etc.).
 
 Run log
 -------

@@ -94,14 +94,18 @@ if grep -q "^${jumpbox_user}:!" /etc/shadow; then
   $SUDO usermod -p '*' "$jumpbox_user"
 fi
 
+# NOPASSWD for this user only (not the whole sudo group), validated in a temp
+# file before it is installed so a bad line can never break sudo.
 sudoers_file="/etc/sudoers.d/jumpbox"
-sudoers_line="%sudo ALL=(ALL:ALL) NOPASSWD:ALL"
-if [ ! -f "$sudoers_file" ] || ! grep -qxF "$sudoers_line" "$sudoers_file"; then
-  echo "$sudoers_line" | $SUDO tee "$sudoers_file" >/dev/null
+sudoers_line="$jumpbox_user ALL=(ALL:ALL) NOPASSWD:ALL"
+if ! $SUDO grep -qxF "$sudoers_line" "$sudoers_file" 2>/dev/null; then
+  sudoers_tmp="$(mktemp)"
+  echo "$sudoers_line" > "$sudoers_tmp"
   # shellcheck disable=SC2086
-  $SUDO chmod 440 "$sudoers_file"
+  $SUDO visudo -cf "$sudoers_tmp"
   # shellcheck disable=SC2086
-  $SUDO visudo -cf "$sudoers_file"
+  $SUDO install -m 440 -o root -g root "$sudoers_tmp" "$sudoers_file"
+  rm -f "$sudoers_tmp"
 fi
 
 user_home=$(getent passwd "$jumpbox_user" | cut -d: -f6)
@@ -119,12 +123,29 @@ $SUDO chmod 700 "$ssh_dir"
 # shellcheck disable=SC2086
 $SUDO chmod 600 "$auth_keys"
 
-if [ ! -s "$auth_keys" ]; then
-  printf '%s\n' "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEvadfIkdsxO2zZm0Nkv8wAojLustJ/3Wh3xELuIp3M7" \
-    | $SUDO tee -a "$auth_keys" >/dev/null
+# The public keys on the repo owner's GitHub account go in a marked block of
+# authorized_keys, replaced on every run, so a key removed on GitHub is removed
+# here and lines added by hand stay. If the download fails the file is left
+# alone.
+GITHUB_KEYS_URL="https://github.com/jonstorer.keys"
+KEYS_BEGIN="# BEGIN laptop github keys"
+KEYS_END="# END laptop github keys"
+_keys="$(curl -fsSL "$GITHUB_KEYS_URL" 2>/dev/null | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
+if [ -n "$_keys" ]; then
+  _ak_new="$(mktemp)"
+  {
+    $SUDO cat "$auth_keys" | awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip'
+    printf '%s\n%s\n%s\n' "$KEYS_BEGIN" "$_keys" "$KEYS_END"
+  } > "$_ak_new"
+  # shellcheck disable=SC2086
+  $SUDO install -m 600 -o "$jumpbox_user" -g "$jumpbox_user" "$_ak_new" "$auth_keys"
+  rm -f "$_ak_new"
+  echo "Installed $(printf '%s\n' "$_keys" | wc -l | tr -d ' ') SSH key(s) from $GITHUB_KEYS_URL."
+else
+  echo "Warning: no SSH keys downloaded from $GITHUB_KEYS_URL; authorized_keys left as is." >&2
 fi
 
-drop_in="/etc/ssh/sshd_config.d/99-jumpbox.conf"
+drop_in="/etc/ssh/sshd_config.d/10-jumpbox.conf"
 sshd_config="/etc/ssh/sshd_config"
 
 if ! grep -q '^Include /etc/ssh/sshd_config.d/\*.conf' "$sshd_config" 2>/dev/null; then
@@ -144,7 +165,16 @@ EOF
 old_drop_in=""
 [ -f "$drop_in" ] && old_drop_in=$(cat "$drop_in")
 
-if [ "$new_drop_in" != "$old_drop_in" ]; then
+# An older version wrote this as 99-jumpbox.conf, which distro files such as
+# 50-cloud-init.conf override because the first value wins.
+# shellcheck disable=SC2086
+$SUDO rm -f /etc/ssh/sshd_config.d/99-jumpbox.conf
+
+# Password login goes off only once authorized_keys holds a key from the
+# block, so a failed download can't lock anyone out.
+if ! $SUDO grep -qF "$KEYS_BEGIN" "$auth_keys" 2>/dev/null; then
+  echo "No GitHub keys installed; leaving password login on." >&2
+elif [ "$new_drop_in" != "$old_drop_in" ]; then
   # shellcheck disable=SC2086
   $SUDO mkdir -p "$(dirname "$drop_in")"
   printf '%s\n' "$new_drop_in" | $SUDO tee "$drop_in" >/dev/null
@@ -156,15 +186,16 @@ fi
 
 echo ""
 echo "== debian-jumpbox setup summary =="
-echo "sshd hardened: password auth disabled, pubkey only."
-if [ ! -s "$auth_keys" ]; then
-  echo "Note: $auth_keys is still empty -- paste your public key in before you disconnect."
+if [ -f "$drop_in" ]; then
+  echo "sshd hardened: password auth disabled, pubkey only."
+else
+  echo "Password login is still on: no GitHub keys were installed (see the warning above)."
 fi
 
 echo ""
 if tailscale_ip=$(tailscale ip -4 2>/dev/null) && [ -n "$tailscale_ip" ]; then
   echo "Tailscale is up. IP: $tailscale_ip"
-elif [ -r /dev/tty ]; then
+elif (exec < /dev/tty) 2>/dev/null; then
   # Tailscale has no username/password login -- `tailscale up` prints a URL
   # for browser-based SSO and blocks here until you finish it there.
   echo "Starting Tailscale login -- open the URL below to authenticate:"
@@ -184,7 +215,7 @@ echo ""
 echo "Host jumpbox"
 echo "  User $jumpbox_user"
 echo "  HostName $tailscale_ip"
-echo "  IdentityFile ~/.ssh/personal_id_ed25519"
+echo "  IdentityFile ~/.ssh/id_ed25519"
 echo "  IdentitiesOnly yes"
 echo "  PreferredAuthentications publickey"
 echo "  ControlMaster auto"

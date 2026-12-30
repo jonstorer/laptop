@@ -78,6 +78,7 @@ sudo env DEBIAN_FRONTEND=noninteractive apt install -y \
   pipx \
   python3-pip \
   ripgrep \
+  sqlite3 \
   tmux \
   trash-cli \
   vim \
@@ -313,6 +314,52 @@ sudo systemctl start ssh
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519 -C "$USER@$(hostname)"
 
 ###############################################################################
+# SSH keys -- trust the public keys registered on the repo owner's GitHub     #
+###############################################################################
+
+# https://github.com/jonstorer.keys lists the public keys on that GitHub
+# account. They live in a marked block of ~/.ssh/authorized_keys that is
+# replaced on every run, so a key removed on GitHub is removed here; lines
+# added by hand outside the block stay. If the download fails the file is left
+# alone.
+GITHUB_KEYS_URL="https://github.com/jonstorer.keys"
+KEYS_BEGIN="# BEGIN laptop github keys"
+KEYS_END="# END laptop github keys"
+AUTH_KEYS="$HOME/.ssh/authorized_keys"
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$AUTH_KEYS"
+chmod 600 "$AUTH_KEYS"
+_keys="$( { curl -fsSL "$GITHUB_KEYS_URL" 2>/dev/null || wget -qO- "$GITHUB_KEYS_URL" 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
+if [ -n "$_keys" ]; then
+  _ak_tmp="$AUTH_KEYS.tmp"
+  { awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip' "$AUTH_KEYS"
+    printf '%s\n%s\n%s\n' "$KEYS_BEGIN" "$_keys" "$KEYS_END"; } > "$_ak_tmp"
+  chmod 600 "$_ak_tmp"
+  mv "$_ak_tmp" "$AUTH_KEYS"
+  echo "Installed $(printf '%s\n' "$_keys" | wc -l | tr -d ' ') SSH key(s) from $GITHUB_KEYS_URL."
+else
+  echo "Warning: no SSH keys downloaded from $GITHUB_KEYS_URL; authorized_keys left as is." >&2
+fi
+
+# Password login over SSH is turned off only once authorized_keys holds a key
+# from the block, so a failed download can't lock anyone out. sshd reads a
+# drop-in from sshd_config.d (first value wins, so 10- beats distro files).
+SSHD_DROPIN="/etc/ssh/sshd_config.d/10-laptop.conf"
+if grep -qF "$KEYS_BEGIN" "$AUTH_KEYS" && grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config 2>/dev/null; then
+  if ! grep -qs '^PasswordAuthentication no' "$SSHD_DROPIN"; then
+    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee "$SSHD_DROPIN" > /dev/null
+    if sudo /usr/sbin/sshd -t; then
+      echo "Password login over SSH is off; keys only."
+      sudo systemctl reload ssh
+    else
+      sudo rm -f "$SSHD_DROPIN"
+      echo "Warning: sshd rejected the config; password login left on." >&2
+    fi
+  fi
+fi
+
+###############################################################################
 # zsh                                                                         #
 ###############################################################################
 
@@ -346,38 +393,54 @@ fi
 wait_for_apt
 sudo env DEBIAN_FRONTEND=noninteractive apt install -y iw
 
-WIFI_DISPATCHER="/etc/NetworkManager/dispatcher.d/99-wifi-powersave"
-# shellcheck disable=SC2016
-WIFI_DISPATCHER_CONTENT='#!/bin/sh
+# NetworkManager only exists on desktop installs; a server install uses
+# netplan with systemd-networkd, so the dispatcher and the watchdog are
+# skipped there.
+if command -v NetworkManager > /dev/null 2>&1 && [ -d /etc/NetworkManager/dispatcher.d ]; then
+  WIFI_DISPATCHER="/etc/NetworkManager/dispatcher.d/99-wifi-powersave"
+  # shellcheck disable=SC2016
+  WIFI_DISPATCHER_CONTENT='#!/bin/sh
 # Disable WiFi power management on connect
 [ "$2" = "up" ] && iw dev "$1" set power_save off 2>/dev/null || true
 '
-if [ "$(sudo cat "$WIFI_DISPATCHER" 2>/dev/null)" != "$(printf '%s' "$WIFI_DISPATCHER_CONTENT")" ]; then
-  printf '%s' "$WIFI_DISPATCHER_CONTENT" | sudo tee "$WIFI_DISPATCHER" > /dev/null
+  if [ "$(sudo cat "$WIFI_DISPATCHER" 2>/dev/null)" != "$(printf '%s' "$WIFI_DISPATCHER_CONTENT")" ]; then
+    printf '%s' "$WIFI_DISPATCHER_CONTENT" | sudo tee "$WIFI_DISPATCHER" > /dev/null
+  fi
+  sudo chmod +x "$WIFI_DISPATCHER"
+else
+  echo "NetworkManager not found; skipping the WiFi power-save dispatcher and watchdog."
 fi
-sudo chmod +x "$WIFI_DISPATCHER"
 
 # Mask sleep/suspend targets so nothing ever puts the box (and its WiFi) to
 # sleep. mask is idempotent -- it's a no-op if already masked.
 sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 
 # Cron-based watchdog: ping the default gateway every minute and restart
-# NetworkManager if it doesn't answer. Runs from root's crontab, not the
-# user's, since restarting NetworkManager needs root.
-# shellcheck disable=SC2016
-WIFI_CRON='* * * * * ping -c 1 -W 5 $(ip route | grep default | awk '"'"'{print $3}'"'"') > /dev/null 2>&1 || systemctl restart NetworkManager'
-if ! sudo crontab -l 2>/dev/null | grep -qF "$WIFI_CRON"; then
-  (sudo crontab -l 2>/dev/null; echo "$WIFI_CRON") | sudo crontab -
+# NetworkManager if it doesn't answer or there is no default route. Runs from
+# root's crontab, not the user's, since restarting NetworkManager needs root.
+# With both Ethernet and WiFi up there are two default routes, so only the
+# first gateway is pinged.
+if command -v NetworkManager > /dev/null 2>&1; then
+  # shellcheck disable=SC2016
+  OLD_WIFI_CRON='* * * * * ping -c 1 -W 5 $(ip route | grep default | awk '"'"'{print $3}'"'"') > /dev/null 2>&1 || systemctl restart NetworkManager'
+  # shellcheck disable=SC2016
+  WIFI_CRON='* * * * * gw=$(ip route | awk '"'"'/^default/ {print $3; exit}'"'"'); [ -n "$gw" ] && ping -c 1 -W 5 "$gw" > /dev/null 2>&1 || systemctl restart NetworkManager'
+  if ! sudo crontab -l 2>/dev/null | grep -qF "$WIFI_CRON"; then
+    (sudo crontab -l 2>/dev/null | grep -vF "$OLD_WIFI_CRON"; echo "$WIFI_CRON") | sudo crontab -
+  fi
 fi
 
 ###############################################################################
 # Time sync -- clock skew breaks OAuth flows and GitHub Actions auth         #
 ###############################################################################
 
-if ! systemctl list-unit-files systemd-timesyncd.service > /dev/null 2>&1; then
-  sudo env DEBIAN_FRONTEND=noninteractive apt install -y systemd-timesyncd
+# chrony is Ubuntu 26.04's time daemon. It conflicts with systemd-timesyncd,
+# so installing it replaces timesyncd on a box that still has it.
+if ! dpkg -s chrony > /dev/null 2>&1; then
+  wait_for_apt
+  sudo env DEBIAN_FRONTEND=noninteractive apt install -y chrony
 fi
-sudo systemctl enable --now systemd-timesyncd
+sudo systemctl enable --now chrony
 
 ###############################################################################
 # GitHub Actions self-hosted runner -- opt in with GITHUB_RUNNER_REPO         #
@@ -494,9 +557,11 @@ if [ -n "$RUNNER_REPO" ] || [ -f "$RUNNER_DIR/config.sh" ]; then
 
   if [ "$RUNNER_REGISTERED" -eq 1 ]; then
     # svc.sh writes a real unit to /etc/systemd/system, daemon-reloads and
-    # enables it. It refuses to install over an existing unit, and its status
-    # subcommand exits non-zero when there is none, which is the guard.
-    if ! (cd "$RUNNER_DIR" && sudo ./svc.sh status) > /dev/null 2>&1; then
+    # enables it, and refuses to install over an existing unit. `svc.sh status`
+    # also fails when the unit exists but is stopped or failed, so the guard
+    # asks systemd whether the unit file exists instead.
+    RUNNER_UNIT="actions.runner.$(printf '%s' "$RUNNER_REPO" | tr '/' '-').$(hostname).service"
+    if ! systemctl list-unit-files "$RUNNER_UNIT" 2> /dev/null | grep -q "^$RUNNER_UNIT"; then
       echo "Installing the GitHub Actions runner as a systemd service ..."
       (cd "$RUNNER_DIR" && sudo ./svc.sh install "$USER")
     fi
