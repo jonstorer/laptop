@@ -46,7 +46,7 @@ sudo -v
 # so it never holds the log pipe open after the script ends.
 while true; do sudo -n true; sleep 10; kill -0 "$$" || exit; done >/dev/null 2>&1 &
 
-# Run logging -- append one tab-separated line per run to ~/.laptop/runs.log so
+# Run logging -- append one tab-separated line per run to ~/.laptop/logs/runs.log so
 # it's easy to see which script ran on which host, when, for how long, against
 # which repo commit, and whether it succeeded. The commit is fetched lazily at
 # exit (via curl or wget) and falls back to "unknown" when offline or unset.
@@ -61,11 +61,11 @@ log_run() {
   _commit=$( { curl -fsSL "$_api" 2>/dev/null || wget -qO- "$_api" 2>/dev/null; } \
     | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-12)
   [ -n "$_commit" ] || _commit="unknown"
-  mkdir -p "$HOME/.laptop"
+  mkdir -p "$HOME/.laptop/logs"
   printf '%s\t%s\t%s\t%s\t%s\t%ss\texit=%s\n' \
     "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
     "$LAPTOP_SCRIPT" "$(hostname)" "$_commit" \
-    "$_outcome" "$_dur" "$_ret" >> "$HOME/.laptop/runs.log"
+    "$_outcome" "$_dur" "$_ret" >> "$HOME/.laptop/logs/runs.log"
 }
 
 # Runs on every exit. Records the run, then hands the terminal back and waits
@@ -133,6 +133,52 @@ nc -z localhost 22 2>/dev/null || \
 
 nc -z localhost 5900 2>/dev/null || \
   sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist
+
+###############################################################################
+# SSH keys -- trust the public keys registered on the repo owner's GitHub     #
+###############################################################################
+
+# https://github.com/jonstorer.keys lists the public keys on that GitHub
+# account. They live in a marked block of ~/.ssh/authorized_keys that is
+# replaced on every run, so a key removed on GitHub is removed here; lines
+# added by hand outside the block stay. If the download fails the file is left
+# alone.
+GITHUB_KEYS_URL="https://github.com/jonstorer.keys"
+KEYS_BEGIN="# BEGIN laptop github keys"
+KEYS_END="# END laptop github keys"
+AUTH_KEYS="$HOME/.ssh/authorized_keys"
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$AUTH_KEYS"
+chmod 600 "$AUTH_KEYS"
+_keys="$( { curl -fsSL "$GITHUB_KEYS_URL" 2>/dev/null || wget -qO- "$GITHUB_KEYS_URL" 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
+if [ -n "$_keys" ]; then
+  _ak_tmp="$AUTH_KEYS.tmp"
+  { awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip' "$AUTH_KEYS"
+    printf '%s\n%s\n%s\n' "$KEYS_BEGIN" "$_keys" "$KEYS_END"; } > "$_ak_tmp"
+  chmod 600 "$_ak_tmp"
+  mv "$_ak_tmp" "$AUTH_KEYS"
+  echo "Installed $(printf '%s\n' "$_keys" | wc -l | tr -d ' ') SSH key(s) from $GITHUB_KEYS_URL."
+else
+  echo "Warning: no SSH keys downloaded from $GITHUB_KEYS_URL; authorized_keys left as is." >&2
+fi
+
+# Password login over SSH is turned off only once authorized_keys holds a key
+# from the block, so a failed download can't lock anyone out. sshd reads a
+# drop-in from sshd_config.d (first value wins, so 10- beats distro files).
+SSHD_DROPIN="/etc/ssh/sshd_config.d/10-laptop.conf"
+if grep -qF "$KEYS_BEGIN" "$AUTH_KEYS" && grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config 2>/dev/null; then
+  if ! grep -qs '^PasswordAuthentication no' "$SSHD_DROPIN"; then
+    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee "$SSHD_DROPIN" > /dev/null
+    if sudo /usr/sbin/sshd -t; then
+      echo "Password login over SSH is off; keys only."
+      # macOS starts sshd per connection, so there is nothing to reload.
+    else
+      sudo rm -f "$SSHD_DROPIN"
+      echo "Warning: sshd rejected the config; password login left on." >&2
+    fi
+  fi
+fi
 
 ###############################################################################
 # zsh                                                                         #
@@ -211,19 +257,23 @@ fi
 # health-check -- warn before trouble takes the box down                      #
 ###############################################################################
 
-# Runs as root every 15 minutes and checks the things most likely to precede
-# an unattended failure: a full disk, heavy swapping, lost AC power (if a UPS
-# is connected and macOS recognizes it), and the OpenClaw gateway being down. Every run appends one summary line
-# to the log for trend-watching -- no push/text/email wiring for now, just
-# `tail -f /var/log/laptop-health.log` (or grep it) when checking in.
-HEALTH_SCRIPT="$HOME/Scripts/health-check.sh"
-mkdir -p "$HOME/Scripts"
+# Runs every 15 minutes from boot, as the box user rather than root: none of
+# the checks need root, and the script lives in the user's home, so running it
+# as root would let anything running as the user edit it and gain root. It's a
+# LaunchDaemon with UserName set, so it runs even when nobody is logged in.
+# Checks the things most likely to precede an unattended failure: a full
+# disk, heavy swapping, lost AC power (if a UPS is connected and macOS
+# recognizes it), and the OpenClaw gateway being down. Every run appends one
+# summary line to the log for trend-watching -- no push/text/email wiring for
+# now, just `tail -f ~/.laptop/logs/health.log` (or grep it) when checking in.
+HEALTH_SCRIPT="$HOME/.laptop/bin/health-check.sh"
+mkdir -p "$HOME/.laptop/bin"
 cat > "$HEALTH_SCRIPT" <<'HEALTHSH'
 #!/bin/zsh
 
 BOX_USER="__BOX_USER__"
 BOX_HOME="__BOX_HOME__"
-LOG="/var/log/laptop-health.log"
+LOG="$BOX_HOME/.laptop/logs/health.log"
 
 alerts=""
 alert_count=0
@@ -267,7 +317,7 @@ printf '%s\tdisk=%s%%\tswap=%sMB\talerts=%s\t%s\n' \
 HEALTHSH
 sed -e "s|__BOX_USER__|$USER|" -e "s|__BOX_HOME__|$HOME|" "$HEALTH_SCRIPT" > "$HEALTH_SCRIPT.tmp" \
   && mv "$HEALTH_SCRIPT.tmp" "$HEALTH_SCRIPT"
-chmod +x "$HEALTH_SCRIPT"
+chmod 755 "$HEALTH_SCRIPT"
 
 HEALTH_PLIST="/Library/LaunchDaemons/com.laptop.health-check.plist"
 sudo tee "$HEALTH_PLIST" > /dev/null <<EOF
@@ -277,6 +327,8 @@ sudo tee "$HEALTH_PLIST" > /dev/null <<EOF
 <dict>
     <key>Label</key>
     <string>com.laptop.health-check</string>
+    <key>UserName</key>
+    <string>$USER</string>
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>
@@ -290,7 +342,7 @@ sudo tee "$HEALTH_PLIST" > /dev/null <<EOF
 </plist>
 EOF
 
-# LaunchDaemons load into the system domain (not gui/<uid>) and run as root.
+# LaunchDaemons load into the system domain (not gui/<uid>); UserName drops root.
 sudo launchctl bootout system/com.laptop.health-check 2>/dev/null || true
 sudo launchctl bootstrap system "$HEALTH_PLIST"
 
@@ -369,6 +421,13 @@ if ! grep -qF 'mise activate' "$ZPROFILE" 2>/dev/null; then
   printf '\neval "$(mise activate zsh)"\n' >> "$ZPROFILE"
 fi
 
+# Homebrew's sqlite is keg-only, so put its sqlite3 ahead of the older one
+# that ships with macOS.
+if ! grep -qF 'opt/sqlite/bin' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\nexport PATH="/opt/homebrew/opt/sqlite/bin:$PATH"\n' >> "$ZPROFILE"
+fi
+
 ###############################################################################
 # Claude Code CLI -- native installer                                         #
 ###############################################################################
@@ -417,25 +476,28 @@ else
   echo "OpenClaw already installed, skipping."
 fi
 
-# Existing files are never overwritten, so edits made on the box stick.
-OPENCLAW_WORKSPACE="$HOME/.openclaw/workspace"
-mkdir -p "$OPENCLAW_WORKSPACE"
-if [ ! -f "$OPENCLAW_WORKSPACE/AGENTS.md" ]; then
-  cat > "$OPENCLAW_WORKSPACE/AGENTS.md" <<'BRIEF'
-# This machine
+# OpenClaw writes its own AGENTS.md (rules and priorities) during onboarding
+# and never overwrites an existing one, so this script never creates it.
+# Once onboarding has written it, a "This machine" section is appended once;
+# until then TODO.md says to rerun this script after onboarding.
+OPENCLAW_AGENTS="$HOME/.openclaw/workspace/AGENTS.md"
+OPENCLAW_MACHINE_MARK="<!-- mac-openclaw: machine notes -->"
+if [ -f "$OPENCLAW_AGENTS" ] && ! grep -qF "$OPENCLAW_MACHINE_MARK" "$OPENCLAW_AGENTS"; then
+  cat >> "$OPENCLAW_AGENTS" <<BRIEF
+
+$OPENCLAW_MACHINE_MARK
+## This machine
 
 You are running on a dedicated Apple Silicon Mac mini that exists for you to
 use. It is unattended and headless: no one is at the keyboard, so act on your
 own judgment instead of asking first, don't wait for interactive prompts, and
 prefer non-interactive flags. Report what you did afterwards.
 
-- Tools: Homebrew (`brew`), mise (Node LTS, Python), uv, gh, jq, yq, sqlite3,
-  ripgrep, fd, cliclick, tmux, Google Chrome, Bitwarden CLI (`bw`, view-only;
+- Tools: Homebrew (\`brew\`), mise (Node LTS, Python), uv, gh, jq, yq, sqlite3,
+  ripgrep, fd, cliclick, tmux, Google Chrome, Bitwarden CLI (\`bw\`, view-only;
   passwords live there, never in files).
-- Long jobs should run inside tmux or as launchd jobs so they survive a
-  dropped SSH connection.
 - The machine reboots itself after power loss and never sleeps. Health-check
-  log: `/var/log/laptop-health.log`. Setup script runs: `~/.laptop/runs.log`.
+  log: \`~/.laptop/logs/health.log\`. Setup script runs: \`~/.laptop/logs/runs.log\`.
 - The owner reaches it over Tailscale (SSH, Screen Sharing) and over Telegram.
 - Don't disable SSH, Screen Sharing, Tailscale or the pmset sleep settings:
   they are the owner's only way back in.
@@ -495,7 +557,8 @@ _CLAUDE=$(_ok "claude auth status")
 _BW=$(_ok "bw login --check")
 _OPENCLAW=$(_ok "command -v openclaw")
 _GATEWAY=$(_ok "nc -z 127.0.0.1 18789")
-_TELEGRAM=$(_ok "grep -q botToken $HOME/.openclaw/openclaw.json")
+_TELEGRAM=$(_ok "grep -q botToken '$HOME/.openclaw/openclaw.json'")
+_MACHINE_NOTES=$(_ok "grep -qF '$OPENCLAW_MACHINE_MARK' '$OPENCLAW_AGENTS'")
 _GENERATED=$(date '+%Y-%m-%d %H:%M:%S')
 TODO_FILE="$HOME/TODO.md"
 
@@ -515,12 +578,12 @@ _Last updated: $_GENERATED — rerun mac-openclaw to refresh status._
 - [ ] Give this machine its own SSH key for GitHub (\`ssh-keygen -t ed25519\`, add the public key to the dedicated GitHub account)
 - [$_GIT] Set git identity: \`git config --global user.name "Name" && git config --global user.email "you@example.com"\`
 - [$_GH] Authenticate GitHub CLI: \`gh auth login\`. Use a dedicated account or a fine-grained token scoped to only the repos the agent should touch
-- [ ] Full Disk Access (System Settings → Privacy & Security) for \`/usr/libexec/sshd-keygen-wrapper\` so the agent can read protected folders over SSH
-- [ ] For browser/GUI tasks, grant Accessibility and Screen Recording to Google Chrome and to \`/usr/libexec/sshd-keygen-wrapper\`
 - [$_CLAUDE] Authenticate the Claude CLI: run \`claude\` and then \`/login\` with your claude.ai subscription (needs an interactive terminal: SSH or Screen Sharing)
 - [ ] Open the Claude and Claude Duet apps once and sign in, then add both to System Settings → General → Login Items so they return after a reboot
 - [$_OPENCLAW] OpenClaw is installed. If not: \`curl -fsSL https://openclaw.ai/install.sh | bash -s -- --no-onboard\`, then open a new terminal
 - [$_GATEWAY] Onboard OpenClaw and install its gateway as a launch agent: \`openclaw onboard --install-daemon\` (needs an interactive terminal; sign in with your Claude account or paste an API key when asked). Check with \`openclaw gateway status\`; it should listen on port 18789
+- [$_MACHINE_NOTES] After onboarding, rerun mac-openclaw once: it appends a "This machine" section to \`~/.openclaw/workspace/AGENTS.md\` (the file onboarding creates)
+- [ ] Permissions for the agent, after onboarding: find the program the gateway runs with \`ps -axo comm,args | grep -i [o]penclaw\` (usually a \`node\` binary). In System Settings → Privacy & Security, add that binary to Full Disk Access, Accessibility and Screen Recording (use + then Cmd-Shift-G to paste its path), and add Google Chrome to Accessibility and Screen Recording. Restart the gateway afterwards: \`openclaw gateway stop && openclaw gateway start\`
 - [$_TELEGRAM] Connect Telegram: create a bot with @BotFather and copy its token, run \`openclaw channels add --channel telegram --token <bot-token>\`, send your bot a message, then \`openclaw pairing list telegram\` and \`openclaw pairing approve telegram <CODE>\` (codes expire after an hour)
 - [$_BW] Bitwarden: create a free Bitwarden account for this box, share a collection from your own account with it as view-only (it can read passwords, not change them), then run \`bw login\`
 TODO
@@ -553,7 +616,7 @@ case "$_SSH$_VNC$_TS$_CLAUDE$_OPENCLAW$_GATEWAY$_TELEGRAM" in
   *" "*) echo "Anything unchecked above: see the matching item in $TODO_FILE."; echo "" ;;
 esac
 echo "Health checks: every 15 min via LaunchDaemon (com.laptop.health-check)."
-echo "  Log: /var/log/laptop-health.log (tail it -- no alerting configured)."
+echo "  Log: ~/.laptop/logs/health.log (tail it -- no alerting configured)."
 echo ""
 echo "Manual steps: $TODO_FILE"
 echo "============================================================"

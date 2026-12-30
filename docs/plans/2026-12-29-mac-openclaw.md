@@ -8,7 +8,7 @@ No ticket covers this.
 
 - **Host:** an Apple Silicon Mac mini.
 - **Agent runtime:** OpenClaw's gateway runs as a launchd daemon. Chat channels, cron and heartbeats come from OpenClaw.
-- **Briefing:** the OpenClaw workspace holds an `AGENTS.md` that describes the machine and tells the agent to act without checking in first.
+- **Briefing:** after onboarding creates OpenClaw's own `AGENTS.md`, the script appends a "This machine" section, once, that describes the box and tells the agent to act without checking in first. Rerunning the script after onboarding adds it.
 - **Channel:** Telegram. It needs a bot token from BotFather and no Apple ID on the box.
 - **Models:**
   - The main agent is Claude, signed in during `openclaw onboard`. If a subscription login is refused, onboarding takes an Anthropic API key or an OpenRouter key instead, with no script change.
@@ -17,18 +17,18 @@ No ticket covers this.
 
 Every step is idempotent and skipped when already done.
 
-- **Run record:** a full per-run log, with a command trace, in `~/.laptop/logs` (mode 600, all kept), and one line per run in `~/.laptop/runs.log`.
-- **Remote access:** SSH, Screen Sharing and Tailscale (formula, with `tailscaled` as a boot-time daemon).
+- **Run record:** a full per-run log, with a command trace, in `~/.laptop/logs` (mode 600, all kept), and one line per run in `~/.laptop/logs/runs.log`.
+- **Remote access:** SSH, Screen Sharing and Tailscale (formula, with `tailscaled` as a boot-time daemon). The public keys on the repo owner's GitHub account are installed in a marked block of `~/.ssh/authorized_keys`, replaced on every run. Once the block holds a key, password login over SSH is turned off.
 - **Always on:** no-sleep power settings, automatic restart after power loss or a freeze, and automation-friendly macOS defaults.
-- **Health check:** a 15-minute launch daemon that logs disk, swap, power and gateway status to `/var/log/laptop-health.log`.
+- **Health check:** a 15-minute launch daemon that runs as the box user, not root, and logs disk, swap, power and gateway status to `~/.laptop/logs/health.log`. The script is `~/.laptop/bin/health-check.sh`.
 - **Tools:**
   - Homebrew formulae `bitwarden-cli`, `cliclick`, `curl`, `fd`, `gh`, `git`, `htop`, `jq`, `mise`, `ripgrep`, `shellcheck`, `sqlite`, `tailscale`, `tmux`, `uv`, `wget` and `yq`
   - the `google-chrome` cask
   - Node LTS and the latest Python through mise
+  - Homebrew's `sqlite3` ahead of the macOS one on `PATH`
 - **Claude:** the Claude Code CLI from the native installer, with a `~/.claude/settings.json` (model, theme, bypass-permissions mode and its prompt skip, push notifications). The Claude desktop app and Claude Duet are installed as login items, by cask when one exists and as a TODO.md item otherwise.
 - **OpenClaw:**
   - installs OpenClaw with the official installer in non-interactive mode (no onboarding, no prompts)
-  - seeds `AGENTS.md` in the OpenClaw workspace
 - **`~/TODO.md`:** every manual step, each with the exact commands or clicks to do it and a live done/not-done status: `openclaw onboard` with daemon install, Telegram bot token and pairing, and sign-ins for Claude, `gh`, `bw` and Tailscale.
 - **Not restored:** project data in `~/claude-workspace`. It is not in the repo.
 
@@ -45,10 +45,10 @@ The repo is public, so the script holds no hostnames, handles or tokens. Specifi
 
 All on the mini. At most 3 rounds of fix-and-rerun; stop and report if round 3 still fails.
 
-1. `sh mac-openclaw` exits 0 twice in a row on the mini. Pass: both runs show `exit=0` in `~/.laptop/runs.log`.
+1. `sh mac-openclaw` exits 0 twice in a row on the mini. Pass: both runs show `exit=0` in `~/.laptop/logs/runs.log`.
 2. After onboarding, the gateway runs under launchd. It comes back within a minute of being killed, and after a reboot with auto-login on.
 3. A Telegram message to the bot gets a reply, and a cron or heartbeat job sends a message unprompted.
-4. `/var/log/laptop-health.log` gets a line within 15 minutes with `alerts=none` with the gateway up, and an alert with it stopped.
+4. `~/.laptop/logs/health.log` gets a line within 15 minutes with `alerts=none` with the gateway up, and an alert with it stopped.
 5. With one Homebrew formula uninstalled and `~/.claude/settings.json` deleted, `sh mac-openclaw` restores both.
 6. CI shellcheck passes on `mac-openclaw`, and the README and workflow list no other script for this box.
 

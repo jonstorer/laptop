@@ -184,11 +184,11 @@ Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 **Apps and tools:** Google Chrome, Claude and Claude Duet (casks); gh, git, mise, uv, ripgrep, fd, shellcheck, sqlite, jq, yq, cliclick, curl, wget, tmux, htop, tailscale, the Bitwarden CLI. Claude Code comes from its native installer, with a `~/.claude/settings.json` that skips permission prompts. Node.js (LTS) and Python come from [mise](https://mise.jdx.dev) as global fallbacks.
 
-**OpenClaw:** installed with the official installer, without onboarding. `~/.openclaw/workspace/AGENTS.md` briefs the agent on the machine and tells it to act without checking in first. Existing files are never overwritten.
+**OpenClaw:** installed with the official installer, without onboarding. After onboarding creates `~/.openclaw/workspace/AGENTS.md`, rerunning the script appends a "This machine" section that briefs the agent on the box and tells it to act without checking in first.
 
-**Remote access:** SSH and Screen Sharing enabled, Tailscale installed and authenticated last, so the rest finishes before the browser login.
+**Remote access:** SSH and Screen Sharing enabled, Tailscale installed and authenticated last, so the rest finishes before the browser login. The public keys on the repo owner's GitHub account go in a marked block of `~/.ssh/authorized_keys`, replaced on every run, and once the block holds a key, password login over SSH is turned off.
 
-**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes logging disk, swap, UPS power and the OpenClaw gateway to `/var/log/laptop-health.log`.
+**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes, run as your user rather than root, logging disk, swap, UPS power and the OpenClaw gateway to `~/.laptop/logs/health.log`.
 
 Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults. Every run is logged in full to `~/.laptop/logs`, and logs are kept.
 
@@ -285,7 +285,7 @@ waits for you to complete it there. Once authenticated, it prints the Tailscale 
 Run log
 -------
 
-Every install script appends one line to `~/.laptop/runs.log` each time it runs,
+Every install script appends one line to `~/.laptop/logs/runs.log` each time it runs,
 so you can see which script ran on which box, when, and whether it worked —
 without having to remember. Each line is tab-separated:
 
@@ -305,12 +305,12 @@ For example:
 - **outcome** is `ok` / `fail` (`reboot` on Windows when WSL needs a restart).
 - **duration** is wall-clock seconds for the run.
 
-The Windows script writes the same format to `%USERPROFILE%\.laptop\runs.log`.
+The Windows script writes the same format to `%USERPROFILE%\.laptop\logs\runs.log`.
 
 View the most recent runs with:
 
 ```sh
-column -t -s "$(printf '\t')" ~/.laptop/runs.log | tail
+column -t -s "$(printf '\t')" ~/.laptop/logs/runs.log | tail
 ```
 
 Contributing
