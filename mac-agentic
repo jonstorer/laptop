@@ -40,13 +40,17 @@ if ! command -v brew > /dev/null 2>&1; then
   NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh')"
 fi
 
-# Ensure brew-installed binaries (nodenv, code, etc.) are on PATH for this script
+# Ensure brew-installed binaries (mise, code, etc.) are on PATH for this script
 if ! command -v brew > /dev/null 2>&1; then
   eval "$(/opt/homebrew/bin/brew shellenv)"
 fi
 
 echo "Updating Homebrew formulae ..."
 brew update --force
+
+# Adopt any cask below that's already present but wasn't installed via
+# Homebrew (e.g. an app installed by hand) instead of failing the whole bundle.
+export HOMEBREW_CASK_OPTS="--adopt"
 
 brew bundle --file=- <<EOF
 cask "alfred"
@@ -84,19 +88,21 @@ brew "tmate"
 brew "grep"
 brew "jq"
 brew "forego"
-brew "nodenv"
+brew "mise"
 EOF
 
-# Configure nodenv and install latest Node.js LTS
-if command -v nodenv > /dev/null 2>&1; then
-  echo "Setting up nodenv and Node.js ..."
+# Node.js via mise, pinning versions per-repo via
+# mise.toml/.nvmrc. `mise use --global` just sets the fallback used outside
+# any pinned repo.
+if command -v mise > /dev/null 2>&1; then
+  echo "Setting up mise and Node.js ..."
+  mise use --global node@lts
+  echo "Node.js LTS set as global default via mise: $(mise exec node -- node -v 2>/dev/null || echo 'unable to verify')"
 
-  # Node.js LTS releases use even-numbered major versions
-  latest_lts=$(nodenv install -l 2>/dev/null | sed 's/^[[:space:]]*//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | awk -F. '$1 % 2 == 0' | tail -1)
-  if [ -n "$latest_lts" ]; then
-    nodenv install -s "$latest_lts"
-    nodenv global "$latest_lts"
-    echo "Node.js $latest_lts set as global default"
+  ZPROFILE="$HOME/.zprofile.local"
+  if ! grep -qF 'mise activate' "$ZPROFILE" 2>/dev/null; then
+    # shellcheck disable=SC2016
+    printf '\neval "$(mise activate zsh)"\n' >> "$ZPROFILE"
   fi
 
   # Shell init (.zshrc) is managed by dotfiles - do not modify
@@ -148,9 +154,6 @@ defaults write NSGlobalDomain AppleEnableSwipeNavigateWithScrolls -bool true
 defaults -currentHost write NSGlobalDomain com.apple.trackpad.threeFingerHorizSwipeGesture -int 1
 defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad TrackpadThreeFingerHorizSwipeGesture -int 1
 defaults write NSGlobalDomain AppleKeyboardUIMode -int 3
-sudo defaults write com.apple.universalaccess closeViewScrollWheelToggle -bool true
-sudo defaults write com.apple.universalaccess HIDScrollZoomModifierMask -int 262144
-sudo defaults write com.apple.universalaccess closeViewZoomFollowsFocus -bool true
 defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool false
 defaults write NSGlobalDomain KeyRepeat -int 1
 

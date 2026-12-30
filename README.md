@@ -32,7 +32,7 @@ Download, review, then execute the script:
 
 #### Mac — Agentic Dev (Apple Silicon)
 
-Human dev machine with AI workflows: Claude, Ollama, VS Code, Claude Code.
+Human dev machine with AI workflows: Claude, Claude Code, VS Code.
 
 ```sh
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-agentic' | sh
@@ -138,13 +138,13 @@ What it sets up
 
 Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
-**Casks:** alfred, docker-desktop, google-chrome, iterm2, postman, rectangle, slack, spotify, textmate, karabiner-elements, ngrok, claude, claude-code, visual-studio-code
+**Casks:** alfred, google-chrome, iterm2, slack, textmate, claude, claude-code, visual-studio-code. A cask whose app is already installed outside Homebrew is adopted instead of failing the run.
 
-**CLI tools:** gnupg, openssl, shellcheck, gcc, git, htop, watch, the_silver_searcher, ripgrep, tmux, vim, zsh, tmate, grep, jq, forego, nodenv
+**CLI tools:** gnupg, openssl, shellcheck, gcc, git, htop, watch, the_silver_searcher, ripgrep, tmux, vim, zsh, tmate, grep, jq, forego, mise
 
-**Node.js:** nodenv installs the latest LTS (even-numbered major version) and sets it as the global default.
+**Node.js:** [mise](https://mise.jdx.dev) sets a global LTS default; per-repo pinned versions (`mise.toml`/`.nvmrc`) take over automatically when you `cd` in.
 
-**AI tools:** Claude Code installed via the official Homebrew cask. VS Code extension `anthropic.claude-code` installed automatically.
+**AI tools:** Claude Code installed via the official Homebrew cask. VS Code extensions `anthropic.claude-code` and `vscodevim.vim` installed automatically.
 
 Sets zsh as the default shell and applies macOS defaults (including disabling Time Machine new-disk prompts).
 
@@ -198,9 +198,9 @@ Writes a `TODO.md` to `$HOME` with instructions and a live status check for each
 
 Uses [Homebrew](http://brew.sh/) for package management. Intel x86_64 only.
 
-**Casks:** alfred, docker-desktop, google-chrome, iterm2, kap, postman, rectangle, slack, spotify, macdown, textmate, karabiner-elements, ngrok, qlstephen
+**Casks:** alfred, docker-desktop, google-chrome, iterm2, kap, postman, rectangle, slack, spotify, textmate, karabiner-elements, ngrok, qlstephen. A cask whose app is already installed outside Homebrew is adopted instead of failing the run.
 
-**CLI tools:** gnupg, openssl, shellcheck, gcc, git, htop, watch, the_silver_searcher, tmux, vim, zsh, tmate, grep, jq, forego, mise
+**CLI tools:** gnupg, openssl, shellcheck, gcc, git, htop, watch, the_silver_searcher, tmux, vim, zsh, tmate, grep, jq, forego, mise. Homebrew ships no bottles for Intel macOS, so installed formulae are not upgraded on a rerun (that would rebuild them from source); casks still upgrade.
 
 **Node.js:** [mise](https://mise.jdx.dev) sets a global LTS default; per-repo pinned versions (`mise.toml`/`.nvmrc`) take over automatically when you `cd` in.
 
