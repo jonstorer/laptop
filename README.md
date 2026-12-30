@@ -14,7 +14,7 @@ Support For:
 
 * macOS (Apple Silicon) — `mac-agentic`
 * macOS (Apple Silicon) — `mac-bluebubbles`
-* macOS (Apple Silicon) — `mac-headless`
+* macOS (Apple Silicon) — `mac-openclaw`
 * macOS (Intel x86_64) — `mac-x86_64`
 * Ubuntu 26.04 LTS (amd64) — `ubuntu`
 * Ubuntu (via WSL2 on Windows) — `ubuntu-wsl`
@@ -46,12 +46,12 @@ Sets up a Mac mini as an iMessage bridge via BlueBubbles, which exposes Messages
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-bluebubbles' | sh
 ```
 
-#### Mac — Headless Devbox (Apple Silicon)
+#### Mac — OpenClaw Box (Apple Silicon)
 
-Sets up a MacBook Pro to run lid-closed, screen-off, as a Claude Code automation box: MCP-connected agent work (e.g. Jira cleanup) now, general dev work later. Reachable via SSH, Screen Sharing, and Tailscale.
+A Mac mini that runs [OpenClaw](https://openclaw.ai), a gateway daemon that acts as a persistent agent and is reached over Telegram: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs OpenClaw with a machine briefing in its workspace, the Claude Code CLI and desktop apps, and the tools an agent reaches for. Onboarding (model login, the gateway launch agent, the Telegram bot) is a manual step in `TODO.md`. Rerunning the script rebuilds a box that has died.
 
 ```sh
-curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-headless' | sh
+curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-openclaw' | sh
 ```
 
 #### Mac — Intel (x86_64)
@@ -162,7 +162,7 @@ Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 **Claude Code:** installed with the native installer.
 
-**SSH:** Remote Login enabled for remote access.
+**SSH:** Remote Login enabled for remote access. The public keys on the repo owner's GitHub account go in a marked block of `~/.ssh/authorized_keys`, replaced on every run, and once the block holds a key, password login over SSH is turned off.
 
 **Screen Sharing:** enabled for remote desktop.
 
@@ -172,33 +172,27 @@ Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
 **Power:** sleep disabled entirely (`pmset`), wake-on-LAN and auto-restart-after-power-loss enabled, and restart-after-freeze requested (the script reports whether macOS accepted it). Automatic macOS updates are left on. FileVault must be off and auto-login on for the Mac to recover from a power cut unattended; both are manual steps.
 
-**Health monitoring:** a root LaunchDaemon (`com.laptop.health-check`) runs every 15 minutes, checking disk space, swap usage, UPS power loss (if a UPS is connected), and whether BlueBubbles/Messages.app are up. Every run appends a summary line (plus any failing checks) to `/var/log/laptop-health.log` — log-only for now, no alerting wired up; tail or grep it when checking in.
+**Health monitoring:** a boot-time LaunchDaemon (`com.laptop.health-check`) runs every 15 minutes as your user rather than root, checking disk space, swap usage, UPS power loss (if a UPS is connected), and whether BlueBubbles/Messages.app are up. Every run appends a summary line (plus any failing checks) to `~/.laptop/logs/health.log` — log-only for now, no alerting wired up; tail or grep it when checking in.
 
 Sets zsh as the default shell and applies macOS defaults optimized for autonomous/headless operation.
 
 Writes a `TODO.md` to the home directory with live status checks for each manual step.
 
-#### Mac — Headless Devbox (Apple Silicon)
+#### Mac — OpenClaw Box (Apple Silicon)
 
 Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
-**Casks:** claude-code, google-chrome, alfred, iterm2, rectangle, textmate
+**Apps and tools:** Google Chrome, Claude and Claude Duet (casks); gh, git, mise, uv, ripgrep, fd, shellcheck, sqlite, jq, yq, cliclick, curl, wget, tmux, htop, tailscale, the Bitwarden CLI. Claude Code comes from its native installer, with a `~/.claude/settings.json` that skips permission prompts. Node.js (LTS) and Python come from [mise](https://mise.jdx.dev) as global fallbacks.
 
-**CLI tools:** curl, forego, git, gnupg, openssl, shellcheck, jq, yq, htop, the_silver_searcher, tmate, tmux, vim, wget, zsh, gh, mise, tailscale
+**OpenClaw:** installed with the official installer, without onboarding. After onboarding creates `~/.openclaw/workspace/AGENTS.md`, rerunning the script appends a "This machine" section that briefs the agent on the box and tells it to act without checking in first.
 
-**Node.js:** [mise](https://mise.jdx.dev) sets a global LTS default; per-repo pinned versions (`mise.toml`/`.nvmrc`) take over automatically when you `cd` in.
+**Remote access:** SSH and Screen Sharing enabled, Tailscale installed and authenticated last, so the rest finishes before the browser login. The public keys on the repo owner's GitHub account go in a marked block of `~/.ssh/authorized_keys`, replaced on every run, and once the block holds a key, password login over SSH is turned off.
 
-**SSH:** attempts to enable Remote Login via `systemsetup`; macOS requires Full Disk Access for the terminal running the script to actually allow this, so it's also a live-checked manual step in `TODO.md` if it doesn't take.
+**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes, run as your user rather than root, logging disk, swap, UPS power and the OpenClaw gateway to `~/.laptop/logs/health.log`.
 
-**Screen Sharing:** enabled for remote desktop — the fallback for interactive steps (browser OAuth for Claude/MCP login, or just working on the box directly with Alfred/iTerm2/Rectangle/TextMate) since the box has no physical display.
+Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults. Every run is logged in full to `~/.laptop/logs`, and logs are kept.
 
-**Tailscale:** installed and daemon started; run `sudo tailscale up` to authenticate.
-
-**Power management:** `pmset` tuned for unattended operation — `disablesleep` keeps the system awake independent of the display (which stays off with the lid closed), plus wake-on-network-access and auto-restart-after-power-failure.
-
-Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults (no confirmation dialogs, no iCloud doc sync).
-
-Writes a `TODO.md` to `$HOME` with live status checks for each manual step (Claude auth, Atlassian MCP, Tailscale auth, git identity, gh auth).
+Writes a `TODO.md` to `$HOME` with instructions and a live status check for each manual step (FileVault, auto-login, Tailscale, Claude login, OpenClaw onboarding, Telegram, Bitwarden).
 
 #### Mac — Intel (x86_64)
 
@@ -291,7 +285,7 @@ waits for you to complete it there. Once authenticated, it prints the Tailscale 
 Run log
 -------
 
-Every install script appends one line to `~/.laptop/runs.log` each time it runs,
+Every install script appends one line to `~/.laptop/logs/runs.log` each time it runs,
 so you can see which script ran on which box, when, and whether it worked —
 without having to remember. Each line is tab-separated:
 
@@ -311,12 +305,12 @@ For example:
 - **outcome** is `ok` / `fail` (`reboot` on Windows when WSL needs a restart).
 - **duration** is wall-clock seconds for the run.
 
-The Windows script writes the same format to `%USERPROFILE%\.laptop\runs.log`.
+The Windows script writes the same format to `%USERPROFILE%\.laptop\logs\runs.log`.
 
 View the most recent runs with:
 
 ```sh
-column -t -s "$(printf '\t')" ~/.laptop/runs.log | tail
+column -t -s "$(printf '\t')" ~/.laptop/logs/runs.log | tail
 ```
 
 Per-run logs (mac-bluebubbles)

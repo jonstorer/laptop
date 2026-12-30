@@ -1,0 +1,622 @@
+#!/bin/sh
+
+# Welcome to the mac-openclaw machine script!
+# Sets up an Apple Silicon Mac mini as an always-on OpenClaw box: a gateway
+# daemon that acts as a persistent agent and is reached over Telegram. Reached
+# over SSH, Screen Sharing and Tailscale; stays awake and recovers from power
+# cuts on its own. Rerunning it on a box that has died rebuilds it.
+# After this script completes, follow the manual steps shown in the summary.
+
+
+# Full-run capture -- everything the script prints (stdout and stderr) is also
+# written to a per-run log, along with a line-numbered trace of every command
+# it runs. The trace goes to the log only, so the terminal stays readable
+# (LAPTOP_DEBUG=1 shows it on the terminal too). After a failure the script
+# prints the log path and the last commands it ran. Logs live outside the repo
+# in ~/.laptop/logs (override with LAPTOP_LOG_DIR), mode 600, all kept.
+# If the log can't be set up, the script carries on without it.
+LAPTOP_LOG_DIR="${LAPTOP_LOG_DIR:-$HOME/.laptop/logs}"
+LAPTOP_LOG="$LAPTOP_LOG_DIR/mac-openclaw-$(date +%Y%m%dT%H%M%S).log"
+LAPTOP_TEE_PID=""
+_fifo="$LAPTOP_LOG_DIR/.fifo.$$"
+if (umask 077; mkdir -p "$LAPTOP_LOG_DIR" && : > "$LAPTOP_LOG" && mkfifo "$_fifo") 2>/dev/null; then
+  exec 3>&1 4>&2   # keep the terminal reachable for the exit summary
+  if [ -n "${LAPTOP_DEBUG:-}" ]; then
+    tee -a "$LAPTOP_LOG" < "$_fifo" &
+  else
+    tee -a "$LAPTOP_LOG" < "$_fifo" | grep --line-buffered -v '^+* \[trace ' &
+  fi
+  LAPTOP_TEE_PID=$!
+  exec > "$_fifo" 2>&1
+  rm -f "$_fifo"
+  PS4='+ [trace ${LINENO}] '
+  set -x
+  echo "=== mac-openclaw $(date '+%Y-%m-%dT%H:%M:%S%z') host=$(hostname) user=$USER shell=${BASH_VERSION:-unknown} debug=${LAPTOP_DEBUG:-0}"
+  echo "Logging to $LAPTOP_LOG"
+else
+  LAPTOP_LOG=""
+  echo "Warning: could not set up $LAPTOP_LOG_DIR; continuing without a log file." >&2
+fi
+
+# Ask for sudo upfront. It stays cached only until the first brew command, so
+# root-level setup runs before Homebrew (see below).
+sudo -v
+
+# Keep using sudo so the permissions don't time out. Its output goes nowhere,
+# so it never holds the log pipe open after the script ends.
+while true; do sudo -n true; sleep 10; kill -0 "$$" || exit; done >/dev/null 2>&1 &
+
+# Run logging -- append one tab-separated line per run to ~/.laptop/logs/runs.log so
+# it's easy to see which script ran on which host, when, for how long, against
+# which repo commit, and whether it succeeded. The commit is fetched lazily at
+# exit (via curl or wget) and falls back to "unknown" when offline or unset.
+LAPTOP_SCRIPT="mac-openclaw"
+LAPTOP_RUN_START=$(date +%s)
+
+log_run() {
+  _ret="$1"
+  _dur=$(( $(date +%s) - LAPTOP_RUN_START ))
+  if [ "$_ret" -eq 0 ]; then _outcome="ok"; else _outcome="fail"; fi
+  _api="https://api.github.com/repos/jonstorer/laptop/commits/main"
+  _commit=$( { curl -fsSL "$_api" 2>/dev/null || wget -qO- "$_api" 2>/dev/null; } \
+    | grep -m1 '"sha"' | cut -d'"' -f4 | cut -c1-12)
+  [ -n "$_commit" ] || _commit="unknown"
+  mkdir -p "$HOME/.laptop/logs"
+  printf '%s\t%s\t%s\t%s\t%s\t%ss\texit=%s\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
+    "$LAPTOP_SCRIPT" "$(hostname)" "$_commit" \
+    "$_outcome" "$_dur" "$_ret" >> "$HOME/.laptop/logs/runs.log"
+}
+
+# Runs on every exit. Records the run, then hands the terminal back and waits
+# (up to 5s) for the log writer to flush, so the summary below is the last
+# thing printed. A background process that inherited the log pipe could keep
+# the writer alive, hence the bound.
+finish() {
+  set +x
+  _ret="$1"
+  log_run "$_ret"
+  if [ -n "$LAPTOP_TEE_PID" ]; then
+    exec 1>&3 2>&4 3>&- 4>&-
+    _n=0
+    while kill -0 "$LAPTOP_TEE_PID" 2>/dev/null && [ "$_n" -lt 50 ]; do
+      sleep 0.1
+      _n=$((_n + 1))
+    done
+  fi
+  if [ "$_ret" -ne 0 ]; then
+    printf '\nfailed (exit %s)\n' "$_ret" >&2
+    if [ -n "$LAPTOP_LOG" ]; then
+      echo "Last commands run:" >&2
+      grep '\[trace ' "$LAPTOP_LOG" | grep -v 'set +x\|finish\|log_run' | tail -n 8 >&2
+    fi
+  fi
+  if [ -n "$LAPTOP_LOG" ]; then
+    printf 'Full log: %s\n\n' "$LAPTOP_LOG" >&2
+    printf 'exit=%s\n' "$_ret" >> "$LAPTOP_LOG"
+  fi
+  exit "$_ret"
+}
+
+trap 'finish $?' EXIT
+set -e
+
+echo "macOS: $(sw_vers -productVersion 2>/dev/null || echo unknown), arch: $(uname -m)"
+
+if [ "$(uname -m)" != "arm64" ]; then
+  echo "This script targets Apple Silicon (Homebrew in /opt/homebrew)." >&2
+  exit 1
+fi
+
+###############################################################################
+# Root-level setup -- runs before Homebrew                                    #
+###############################################################################
+
+# Every brew command resets sudo's cached credentials (brew.sh runs
+# `sudo --reset-timestamp`), so any sudo after the first brew call prompts for
+# the password again, and the keep-alive loop above can't prevent it. Do
+# everything that needs root here, while the password from `sudo -v` is still
+# cached.
+
+###############################################################################
+# SSH -- enable Remote Login for remote access                                #
+###############################################################################
+
+# Probe the port rather than pgrep sshd: macOS starts sshd on demand, so run
+# at the console with nobody connected there's no sshd process to find.
+nc -z localhost 22 2>/dev/null || \
+  sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist
+
+###############################################################################
+# Screen Sharing -- enable for remote desktop                                 #
+###############################################################################
+
+nc -z localhost 5900 2>/dev/null || \
+  sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist
+
+###############################################################################
+# SSH keys -- trust the public keys registered on the repo owner's GitHub     #
+###############################################################################
+
+# https://github.com/jonstorer.keys lists the public keys on that GitHub
+# account. They live in a marked block of ~/.ssh/authorized_keys that is
+# replaced on every run, so a key removed on GitHub is removed here; lines
+# added by hand outside the block stay. If the download fails the file is left
+# alone.
+GITHUB_KEYS_URL="https://github.com/jonstorer.keys"
+KEYS_BEGIN="# BEGIN laptop github keys"
+KEYS_END="# END laptop github keys"
+AUTH_KEYS="$HOME/.ssh/authorized_keys"
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$AUTH_KEYS"
+chmod 600 "$AUTH_KEYS"
+_keys="$( { curl -fsSL "$GITHUB_KEYS_URL" 2>/dev/null || wget -qO- "$GITHUB_KEYS_URL" 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
+if [ -n "$_keys" ]; then
+  _ak_tmp="$AUTH_KEYS.tmp"
+  { awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip' "$AUTH_KEYS"
+    printf '%s\n%s\n%s\n' "$KEYS_BEGIN" "$_keys" "$KEYS_END"; } > "$_ak_tmp"
+  chmod 600 "$_ak_tmp"
+  mv "$_ak_tmp" "$AUTH_KEYS"
+  echo "Installed $(printf '%s\n' "$_keys" | wc -l | tr -d ' ') SSH key(s) from $GITHUB_KEYS_URL."
+else
+  echo "Warning: no SSH keys downloaded from $GITHUB_KEYS_URL; authorized_keys left as is." >&2
+fi
+
+# Password login over SSH is turned off only once authorized_keys holds a key
+# from the block, so a failed download can't lock anyone out. sshd reads a
+# drop-in from sshd_config.d (first value wins, so 10- beats distro files).
+SSHD_DROPIN="/etc/ssh/sshd_config.d/10-laptop.conf"
+if grep -qF "$KEYS_BEGIN" "$AUTH_KEYS" && grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config 2>/dev/null; then
+  if ! grep -qs '^PasswordAuthentication no' "$SSHD_DROPIN"; then
+    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee "$SSHD_DROPIN" > /dev/null
+    if sudo /usr/sbin/sshd -t; then
+      echo "Password login over SSH is off; keys only."
+      # macOS starts sshd per connection, so there is nothing to reload.
+    else
+      sudo rm -f "$SSHD_DROPIN"
+      echo "Warning: sshd rejected the config; password login left on." >&2
+    fi
+  fi
+fi
+
+###############################################################################
+# zsh                                                                         #
+###############################################################################
+
+shell_path="$(command -v zsh)"
+echo "Ensuring default shell is zsh at '$shell_path' ..."
+if ! grep "$shell_path" /etc/shells > /dev/null 2>&1; then
+  sudo sh -c "echo $shell_path >> /etc/shells"
+fi
+if [ "$SHELL" != "$shell_path" ]; then
+  sudo chsh -s "$shell_path" "$USER"
+fi
+
+###############################################################################
+# macOS defaults -- automation-friendly only                                  #
+###############################################################################
+
+echo "Configuring macOS defaults ..."
+
+# Keep background processes alive
+defaults write NSGlobalDomain NSDisableAutomaticTermination -bool true
+
+# No iCloud document syncing
+defaults write NSGlobalDomain NSDocumentSaveNewDocumentsToCloud -bool false
+
+# Reveal IP address, hostname, OS version when clicking clock in login window
+sudo defaults write /Library/Preferences/com.apple.loginwindow AdminHostInfo HostName
+
+# Locale
+defaults write NSGlobalDomain AppleLanguages -array "en"
+defaults write NSGlobalDomain AppleLocale -string "en_US@currency=USD"
+defaults write NSGlobalDomain NSAutomaticSpellingCorrectionEnabled -bool false
+
+# Require password immediately after screensaver
+defaults write com.apple.screensaver askForPassword -int 1
+defaults write com.apple.screensaver askForPasswordDelay -int 0
+
+# No .DS_Store on network volumes
+defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true
+
+# No confirmation dialogs that could block automation
+defaults write com.apple.finder FXEnableExtensionChangeWarning -bool false
+defaults write com.apple.finder WarnOnEmptyTrash -bool false
+
+for app in "Dock" "Finder" "SystemUIServer"; do
+  killall "$app" > /dev/null 2>&1 || true
+done
+
+echo "macOS defaults configured."
+
+###############################################################################
+# Power -- stay up, and come back on its own after an outage or a freeze      #
+###############################################################################
+
+# Disable sleep outright (no battery to save), enable wake-on-LAN as a safety
+# net in case sleep is ever re-enabled, and auto-restart after a power
+# interruption. macOS updates are left on automatic on purpose; turn them off
+# here if a point release ever breaks something the agent relies on.
+echo "Tuning pmset for unattended operation ..."
+sudo pmset -a sleep 0 displaysleep 0 disksleep 0 powernap 0 womp 1 autorestart 1
+
+# Restart after a freeze. systemsetup may not support this on Apple Silicon,
+# so report what the machine says instead of failing the run.
+sudo systemsetup -setrestartfreeze on > /dev/null 2>&1 || true
+echo "Restart after freeze: $(sudo systemsetup -getrestartfreeze 2>&1 | head -1)"
+
+# Auto-login can't be scripted without the account password, and it needs
+# FileVault off: with FileVault on, a power cut parks the Mac at the pre-boot
+# login screen, which SSH can't reach. Both are manual steps in TODO.md below.
+if fdesetup status 2>/dev/null | grep -q "FileVault is On"; then
+  echo "WARNING: FileVault is on -- the Mac can't recover from a power cut unattended." >&2
+fi
+
+###############################################################################
+# health-check -- warn before trouble takes the box down                      #
+###############################################################################
+
+# Runs every 15 minutes from boot, as the box user rather than root: none of
+# the checks need root, and the script lives in the user's home, so running it
+# as root would let anything running as the user edit it and gain root. It's a
+# LaunchDaemon with UserName set, so it runs even when nobody is logged in.
+# Checks the things most likely to precede an unattended failure: a full
+# disk, heavy swapping, lost AC power (if a UPS is connected and macOS
+# recognizes it), and the OpenClaw gateway being down. Every run appends one
+# summary line to the log for trend-watching -- no push/text/email wiring for
+# now, just `tail -f ~/.laptop/logs/health.log` (or grep it) when checking in.
+HEALTH_SCRIPT="$HOME/.laptop/bin/health-check.sh"
+mkdir -p "$HOME/.laptop/bin"
+cat > "$HEALTH_SCRIPT" <<'HEALTHSH'
+#!/bin/zsh
+
+BOX_USER="__BOX_USER__"
+BOX_HOME="__BOX_HOME__"
+LOG="$BOX_HOME/.laptop/logs/health.log"
+
+alerts=""
+alert_count=0
+add_alert() {
+  alert_count=$((alert_count + 1))
+  if [ -n "$alerts" ]; then alerts="$alerts; $1"; else alerts="$1"; fi
+}
+
+# Disk space
+disk_pct=$(df -P / | awk 'NR==2 { gsub("%","",$5); print $5 }')
+[ -n "$disk_pct" ] && [ "$disk_pct" -ge 90 ] && add_alert "Disk: / is ${disk_pct}% full"
+
+# Swap -- heavy sustained swapping on a 16GB box usually means something is
+# leaking or misconfigured, and precedes the box grinding to a halt.
+swap_used=$(sysctl -n vm.swapusage 2>/dev/null | grep -o 'used = [0-9.]*M' | grep -o '[0-9.]*')
+if [ -n "$swap_used" ] && awk "BEGIN { exit !($swap_used > 4096) }"; then
+  add_alert "Memory: swap usage is ${swap_used}MB"
+fi
+
+# Power -- only fires if a UPS is connected and macOS recognizes it.
+batt_line=$(pmset -g batt 2>/dev/null | head -1)
+case "$batt_line" in
+  *"UPS Power"*) add_alert "Power: running on UPS battery, AC power lost" ;;
+esac
+
+# OpenClaw gateway -- the gateway is a per-user launch agent, so it only runs
+# while the box user is logged in. Checked only once its launch agent exists,
+# so a box that hasn't been onboarded yet doesn't alert.
+if find "$BOX_HOME/Library/LaunchAgents" -name '*openclaw*.plist' 2>/dev/null | grep -q .; then
+  console_user=$(stat -f %Su /dev/console 2>/dev/null)
+  if [ "$console_user" != "$BOX_USER" ]; then
+    add_alert "Nobody is logged in as $BOX_USER (auto-login off?): the OpenClaw gateway can't run"
+  elif ! nc -z 127.0.0.1 18789 2>/dev/null; then
+    add_alert "OpenClaw gateway is not listening on port 18789"
+  fi
+fi
+
+printf '%s\tdisk=%s%%\tswap=%sMB\talerts=%s\t%s\n' \
+  "$(date '+%Y-%m-%dT%H:%M:%S%z')" "${disk_pct:-?}" "${swap_used:-0}" \
+  "$alert_count" "${alerts:-none}" >> "$LOG"
+HEALTHSH
+sed -e "s|__BOX_USER__|$USER|" -e "s|__BOX_HOME__|$HOME|" "$HEALTH_SCRIPT" > "$HEALTH_SCRIPT.tmp" \
+  && mv "$HEALTH_SCRIPT.tmp" "$HEALTH_SCRIPT"
+chmod 755 "$HEALTH_SCRIPT"
+
+HEALTH_PLIST="/Library/LaunchDaemons/com.laptop.health-check.plist"
+sudo tee "$HEALTH_PLIST" > /dev/null <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.laptop.health-check</string>
+    <key>UserName</key>
+    <string>$USER</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>$HEALTH_SCRIPT</string>
+    </array>
+</dict>
+</plist>
+EOF
+
+# LaunchDaemons load into the system domain (not gui/<uid>); UserName drops root.
+sudo launchctl bootout system/com.laptop.health-check 2>/dev/null || true
+sudo launchctl bootstrap system "$HEALTH_PLIST"
+
+###############################################################################
+# Homebrew                                                                    #
+###############################################################################
+
+if ! command -v brew > /dev/null 2>&1; then
+  echo "Installing Homebrew ..."
+  NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL 'https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh')"
+fi
+
+eval "$(/opt/homebrew/bin/brew shellenv)"
+
+echo "Updating Homebrew ..."
+brew update --force
+
+# Adopt any cask below that's already present but wasn't installed via
+# Homebrew (e.g. an app installed by hand) instead of failing the whole bundle.
+export HOMEBREW_CASK_OPTS="--adopt"
+
+brew bundle --file=- <<BREWFILE
+# Browser -- for the agent's own browsing/automation, and for one-time OAuth
+# flows done over Screen Sharing
+cask "google-chrome"
+
+# Claude desktop app, and Claude Duet
+cask "claude"
+cask "claude-duet"
+
+# Dev tools
+brew "gh"
+brew "git"
+brew "mise"
+brew "uv"
+brew "ripgrep"
+brew "fd"
+brew "shellcheck"
+brew "sqlite"
+
+# Secrets -- a view-only Bitwarden login for the box
+brew "bitwarden-cli"
+
+# Config manipulation
+brew "jq"
+brew "yq"
+
+# macOS GUI control from the shell (clicks/keys) for computer-use style tasks
+brew "cliclick"
+
+# Networking -- the formula (not the cask) runs tailscaled as a root launchd
+# daemon at boot, before anyone logs in
+brew "curl"
+brew "tailscale"
+brew "wget"
+
+# Persistent sessions
+brew "tmux"
+brew "htop"
+BREWFILE
+
+brew upgrade
+
+###############################################################################
+# Node.js + Python -- via mise, latest LTS / latest stable on every run       #
+###############################################################################
+
+# Global fallbacks only; repos pin their own versions via mise.toml/.nvmrc.
+echo "Setting up mise, Node.js and Python ..."
+mise use --global node@lts
+mise use --global python@latest
+
+ZPROFILE="$HOME/.zprofile.local"
+if ! grep -qF 'mise activate' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\neval "$(mise activate zsh)"\n' >> "$ZPROFILE"
+fi
+
+# Homebrew's sqlite is keg-only, so put its sqlite3 ahead of the older one
+# that ships with macOS.
+if ! grep -qF 'opt/sqlite/bin' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\nexport PATH="/opt/homebrew/opt/sqlite/bin:$PATH"\n' >> "$ZPROFILE"
+fi
+
+###############################################################################
+# Claude Code CLI -- native installer                                         #
+###############################################################################
+
+if ! command -v claude > /dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; then
+  echo "Installing Claude Code CLI ..."
+  /bin/bash -c "$(curl -fsSL https://claude.ai/install.sh)"
+else
+  echo "Claude Code CLI already installed, skipping."
+fi
+
+if ! grep -qF '.local/bin' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$ZPROFILE"
+fi
+
+# Nobody is at the keyboard to approve prompts, so skip them. Keep anything you
+# can't afford to lose off this box. An existing file is never overwritten, so
+# edits made on the box stick.
+mkdir -p "$HOME/.claude"
+SETTINGS="$HOME/.claude/settings.json"
+if [ ! -f "$SETTINGS" ]; then
+  cat > "$SETTINGS" <<'SETTINGSJSON'
+{
+  "model": "sonnet",
+  "theme": "auto",
+  "agentPushNotifEnabled": true,
+  "permissions": { "defaultMode": "bypassPermissions" },
+  "skipDangerousModePermissionPrompt": true
+}
+SETTINGSJSON
+fi
+
+###############################################################################
+# OpenClaw -- install, and brief the agent on this machine                    #
+###############################################################################
+
+# Node comes from mise above; make it visible to the installer. Onboarding
+# (model login, the launch agent for the gateway, the Telegram channel) needs
+# secrets and a browser, so it stays a manual step in TODO.md.
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.openclaw/bin:$PATH"
+if ! command -v openclaw > /dev/null 2>&1; then
+  echo "Installing OpenClaw ..."
+  curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install.sh | bash -s -- --no-onboard
+else
+  echo "OpenClaw already installed, skipping."
+fi
+
+# OpenClaw writes its own AGENTS.md (rules and priorities) during onboarding
+# and never overwrites an existing one, so this script never creates it.
+# Once onboarding has written it, a "This machine" section is appended once;
+# until then TODO.md says to rerun this script after onboarding.
+OPENCLAW_AGENTS="$HOME/.openclaw/workspace/AGENTS.md"
+OPENCLAW_MACHINE_MARK="<!-- mac-openclaw: machine notes -->"
+if [ -f "$OPENCLAW_AGENTS" ] && ! grep -qF "$OPENCLAW_MACHINE_MARK" "$OPENCLAW_AGENTS"; then
+  cat >> "$OPENCLAW_AGENTS" <<BRIEF
+
+$OPENCLAW_MACHINE_MARK
+## This machine
+
+You are running on a dedicated Apple Silicon Mac mini that exists for you to
+use. It is unattended and headless: no one is at the keyboard, so act on your
+own judgment instead of asking first, don't wait for interactive prompts, and
+prefer non-interactive flags. Report what you did afterwards.
+
+- Tools: Homebrew (\`brew\`), mise (Node LTS, Python), uv, gh, jq, yq, sqlite3,
+  ripgrep, fd, cliclick, tmux, Google Chrome, Bitwarden CLI (\`bw\`, view-only;
+  passwords live there, never in files).
+- The machine reboots itself after power loss and never sleeps. Health-check
+  log: \`~/.laptop/logs/health.log\`. Setup script runs: \`~/.laptop/logs/runs.log\`.
+- The owner reaches it over Tailscale (SSH, Screen Sharing) and over Telegram.
+- Don't disable SSH, Screen Sharing, Tailscale or the pmset sleep settings:
+  they are the owner's only way back in.
+BRIEF
+fi
+
+###############################################################################
+# Tailscale -- install if missing, start the daemon, authenticate if needed   #
+###############################################################################
+
+# Last on purpose: authenticating waits on a browser login, so everything
+# above has already finished by then. The Brewfile installs the formula; the
+# check below covers it being missing anyway. Three cases:
+#   not installed          -> install, start, authenticate
+#   installed, not authed  -> start (no-op if running), authenticate
+#   installed and authed   -> nothing to do
+# Authentication prints a login URL and waits for it to be approved; if that
+# doesn't happen in time the script carries on and TODO.md shows it unchecked.
+# Status reads need no root, but starting the daemon and `up` do.
+# shellcheck disable=SC2016
+_TS_CHECK='[ "$(tailscale status --json 2>/dev/null | jq -r ".BackendState // empty")" = Running ]'
+
+command -v tailscale > /dev/null 2>&1 || brew install tailscale
+
+echo "Starting tailscaled (sudo asks for the password again after brew) ..."
+sudo brew services start tailscale
+
+# Give the daemon a few seconds to open its socket
+_n=0
+while [ -z "$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty')" ] && [ "$_n" -lt 15 ]; do
+  sleep 1
+  _n=$((_n + 1))
+done
+
+if sh -c "$_TS_CHECK"; then
+  echo "Tailscale already authenticated."
+else
+  echo "Tailscale is not authenticated. Open the login URL below to approve this Mac ..."
+  sudo tailscale up --timeout 300s || \
+    echo "Tailscale authentication did not finish; run 'sudo tailscale up' later (see TODO.md)."
+fi
+
+###############################################################################
+# Final status + TODO.md -- manual steps with live status                     #
+###############################################################################
+
+_ok() { sh -c "$1" > /dev/null 2>&1 && printf 'x' || printf ' '; }
+
+_FV=$(_ok "fdesetup status | grep -q 'FileVault is Off'")
+_AUTOLOGIN=$(_ok "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser")
+_SSH=$(_ok "nc -z localhost 22")
+_VNC=$(_ok "nc -z localhost 5900")
+_TS=$(_ok "$_TS_CHECK")
+_GIT=$(_ok "git config --global user.name | grep -q . && git config --global user.email | grep -q .")
+_GH=$(_ok "gh auth status")
+_CLAUDE=$(_ok "claude auth status")
+_BW=$(_ok "bw login --check")
+_OPENCLAW=$(_ok "command -v openclaw")
+_GATEWAY=$(_ok "nc -z 127.0.0.1 18789")
+_TELEGRAM=$(_ok "grep -q botToken '$HOME/.openclaw/openclaw.json'")
+_MACHINE_NOTES=$(_ok "grep -qF '$OPENCLAW_MACHINE_MARK' '$OPENCLAW_AGENTS'")
+_GENERATED=$(date '+%Y-%m-%d %H:%M:%S')
+TODO_FILE="$HOME/TODO.md"
+
+cat > "$TODO_FILE" <<TODO
+# Mac OpenClaw Box Setup
+
+_Last updated: $_GENERATED — rerun mac-openclaw to refresh status._
+
+- [$_FV] Turn FileVault off: System Settings → Privacy & Security → FileVault (or \`sudo fdesetup disable\`). With it on, a power cut leaves the Mac stuck at the pre-boot login screen
+- [$_AUTOLOGIN] Enable auto-login: System Settings → Users & Groups → Automatically log in as. The OpenClaw gateway, Chrome and GUI automation need a logged-in session
+- [$_SSH] Remote Login (SSH) listening on port 22. If not: System Settings → General → Sharing → Remote Login
+- [$_VNC] Screen Sharing listening on port 5900. If not: System Settings → General → Sharing → Screen Sharing
+- [$_TS] Authenticate Tailscale: \`sudo tailscale up\`
+- [ ] Disable Tailscale key expiry for this machine in the admin console, or it drops off the tailnet after ~180 days, and you lose access
+- [ ] Tailscale ACL: tag this machine and allow your devices to reach it (SSH, Screen Sharing) but allow it to reach nothing else on the tailnet
+- [ ] Copy your SSH key here: from your main machine, \`ssh-copy-id $USER@<tailscale-ip>\`. Connect without \`-A\` (agent forwarding), so your keys are never usable from this machine
+- [ ] Give this machine its own SSH key for GitHub (\`ssh-keygen -t ed25519\`, add the public key to the dedicated GitHub account)
+- [$_GIT] Set git identity: \`git config --global user.name "Name" && git config --global user.email "you@example.com"\`
+- [$_GH] Authenticate GitHub CLI: \`gh auth login\`. Use a dedicated account or a fine-grained token scoped to only the repos the agent should touch
+- [$_CLAUDE] Authenticate the Claude CLI: run \`claude\` and then \`/login\` with your claude.ai subscription (needs an interactive terminal: SSH or Screen Sharing)
+- [ ] Open the Claude and Claude Duet apps once and sign in, then add both to System Settings → General → Login Items so they return after a reboot
+- [$_OPENCLAW] OpenClaw is installed. If not: \`curl -fsSL https://openclaw.ai/install.sh | bash -s -- --no-onboard\`, then open a new terminal
+- [$_GATEWAY] Onboard OpenClaw and install its gateway as a launch agent: \`openclaw onboard --install-daemon\` (needs an interactive terminal; sign in with your Claude account or paste an API key when asked). Check with \`openclaw gateway status\`; it should listen on port 18789
+- [$_MACHINE_NOTES] After onboarding, rerun mac-openclaw once: it appends a "This machine" section to \`~/.openclaw/workspace/AGENTS.md\` (the file onboarding creates)
+- [ ] Permissions for the agent, after onboarding: find the program the gateway runs with \`ps -axo comm,args | grep -i [o]penclaw\` (usually a \`node\` binary). In System Settings → Privacy & Security, add that binary to Full Disk Access, Accessibility and Screen Recording (use + then Cmd-Shift-G to paste its path), and add Google Chrome to Accessibility and Screen Recording. Restart the gateway afterwards: \`openclaw gateway stop && openclaw gateway start\`
+- [$_TELEGRAM] Connect Telegram: create a bot with @BotFather and copy its token, run \`openclaw channels add --channel telegram --token <bot-token>\`, send your bot a message, then \`openclaw pairing list telegram\` and \`openclaw pairing approve telegram <CODE>\` (codes expire after an hour)
+- [$_BW] Bitwarden: create a free Bitwarden account for this box, share a collection from your own account with it as view-only (it can read passwords, not change them), then run \`bw login\`
+TODO
+
+###############################################################################
+# Summary                                                                     #
+###############################################################################
+
+_iface="$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')"
+LOCAL_IP="$(ipconfig getifaddr "${_iface:-en0}" 2>/dev/null || echo 'unknown')"
+
+echo ""
+echo "============================================================"
+echo "Setup complete. This Mac is an OpenClaw box."
+echo ""
+echo "Local IP:         $LOCAL_IP"
+echo "SSH:              ssh $USER@$LOCAL_IP"
+echo "Screen Sharing:   vnc://$LOCAL_IP"
+echo ""
+echo "Status:"
+echo "  [$_SSH] SSH listening (port 22)"
+echo "  [$_VNC] Screen Sharing listening (port 5900)"
+echo "  [$_TS] Tailscale authenticated and running"
+echo "  [$_CLAUDE] Claude Code authenticated"
+echo "  [$_OPENCLAW] OpenClaw installed"
+echo "  [$_GATEWAY] OpenClaw gateway listening (port 18789)"
+echo "  [$_TELEGRAM] Telegram connected"
+echo ""
+case "$_SSH$_VNC$_TS$_CLAUDE$_OPENCLAW$_GATEWAY$_TELEGRAM" in
+  *" "*) echo "Anything unchecked above: see the matching item in $TODO_FILE."; echo "" ;;
+esac
+echo "Health checks: every 15 min via LaunchDaemon (com.laptop.health-check)."
+echo "  Log: ~/.laptop/logs/health.log (tail it -- no alerting configured)."
+echo ""
+echo "Manual steps: $TODO_FILE"
+echo "============================================================"
