@@ -40,7 +40,7 @@ curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonsto
 
 #### Mac — BlueBubbles iMessage Bridge (Apple Silicon)
 
-Sets up a Mac mini as an iMessage bridge via BlueBubbles, which exposes Messages.app via a web API for other machines to connect to over Tailscale. Also disables sleep (a headless box has nothing to protect) and installs a health-check LaunchDaemon that watches disk space, swap, UPS power, and service liveness every 15 minutes, logging to `/var/log/laptop-health.log`.
+Sets up a Mac mini as an iMessage bridge via BlueBubbles, which exposes Messages.app via a web API for other machines to connect to over Tailscale. Also disables sleep (a headless box has nothing to protect) and installs a health-check LaunchDaemon (run as your user, not root) that watches disk space, swap, UPS power, and service liveness every 15 minutes, logging to `~/.laptop/logs/health.log`.
 
 ```sh
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-bluebubbles' | sh
@@ -305,7 +305,7 @@ For example:
 
 ```
 2026-06-04T11:42:07-0700	ubuntu	devbox	38149cd1f0a2	ok	214s	exit=0
-2026-06-02T09:15:33-0700	mac-agentic	Jonathons-MBP	5a6c09ebc7d1	fail	   8s	exit=1
+2026-06-02T09:15:33-0700	mac-agentic	mymac	5a6c09ebc7d1	fail	   8s	exit=1
 ```
 
 - **commit** is the `main` HEAD short SHA fetched from GitHub at run time (the
