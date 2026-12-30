@@ -43,7 +43,15 @@ fi
 echo "Updating Homebrew formulae ..."
 brew update --force
 
-brew bundle --file=- <<EOF
+# Homebrew ships no bottles for Intel macOS, so every outdated formula would be
+# rebuilt from source -- and some (anything needing rust or llvm) take hours
+# or break outright. Install what's missing but leave installed formulae
+# alone; casks are prebuilt binaries, so those still upgrade below.
+# Adopt any cask below that's already present but wasn't installed via
+# Homebrew (e.g. an app installed by hand) instead of failing the whole bundle.
+export HOMEBREW_CASK_OPTS="--adopt"
+
+brew bundle --no-upgrade --file=- <<EOF
 cask "alfred"
 cask "docker-desktop"
 cask "google-chrome"
@@ -77,6 +85,8 @@ brew "jq"
 brew "forego"
 brew "mise"
 EOF
+
+brew upgrade --cask
 
 # Node.js via mise, pinning versions per-repo via
 # mise.toml/.nvmrc. `mise use --global` just sets the fallback used outside
@@ -133,9 +143,6 @@ defaults write NSGlobalDomain AppleEnableSwipeNavigateWithScrolls -bool true
 defaults -currentHost write NSGlobalDomain com.apple.trackpad.threeFingerHorizSwipeGesture -int 1
 defaults write com.apple.driver.AppleBluetoothMultitouch.trackpad TrackpadThreeFingerHorizSwipeGesture -int 1
 defaults write NSGlobalDomain AppleKeyboardUIMode -int 3
-sudo defaults write com.apple.universalaccess closeViewScrollWheelToggle -bool true
-sudo defaults write com.apple.universalaccess HIDScrollZoomModifierMask -int 262144
-sudo defaults write com.apple.universalaccess closeViewZoomFollowsFocus -bool true
 defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool false
 defaults write NSGlobalDomain KeyRepeat -int 1
 

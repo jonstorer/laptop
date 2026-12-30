@@ -2,15 +2,18 @@
 
 Write-Host "Running laptop script..."
 
+# The whole script runs in a script block so that `return` stops it without
+# `exit`, which would close the console when this is run with `irm | iex`.
+& {
 # --- Run logging -------------------------------------------------------------
 # Append one tab-separated line per run to ~\.laptop\logs\runs.log so it's easy to
 # see which script ran on which host, when, for how long, against which repo
-# commit, and the outcome (ok / fail / reboot). The commit is fetched from the
+# commit, the outcome (ok / fail / reboot) and the exit code. The commit is fetched from the
 # GitHub API and falls back to "unknown" when offline.
 $LaptopScript = "windows"
 $LaptopRunStart = Get-Date
 function Write-LaptopRun {
-  param([string]$Outcome)
+  param([string]$Outcome, [int]$ExitCode = 0)
   $commit = "unknown"
   try {
     $resp = Invoke-RestMethod -Uri "https://api.github.com/repos/jonstorer/laptop/commits/main" `
@@ -20,8 +23,8 @@ function Write-LaptopRun {
   $dur = [int]((Get-Date) - $LaptopRunStart).TotalSeconds
   $dir = Join-Path $HOME ".laptop\logs"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
-  $line = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}s" -f `
-    (Get-Date -Format "yyyy-MM-ddTHH:mm:sszzz"), $LaptopScript, $env:COMPUTERNAME, $commit, $Outcome, $dur
+  $line = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}s`texit={6}" -f `
+    (Get-Date -Format "yyyy-MM-ddTHH:mm:sszzz"), $LaptopScript, $env:COMPUTERNAME, $commit, $Outcome, $dur, $ExitCode
   Add-Content -Path (Join-Path $dir "runs.log") -Value $line
 }
 
@@ -29,8 +32,8 @@ function Write-LaptopRun {
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-Not $isAdmin) {
   Write-Host "This script must be run as Administrator (required for WSL setup). Right-click PowerShell and 'Run as Administrator'." -ForegroundColor Red
-  Write-LaptopRun "fail"
-  exit 1
+  Write-LaptopRun "fail" 1
+  return
 }
 
 Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
@@ -69,8 +72,8 @@ if (-Not $wslReady) {
   if (-Not $wslReady) {
     Write-Host ""
     Write-Host "WSL installation requires a reboot. Please restart your computer, then run this script again." -ForegroundColor Yellow
-    Write-LaptopRun "reboot"
-    exit 0
+    Write-LaptopRun "reboot" 0
+    return
   }
 }
 
@@ -99,15 +102,22 @@ choco upgrade -y `
   slack `
   powershell
 
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Installing Windows applications failed (choco exit code $LASTEXITCODE)." -ForegroundColor Red
+  Write-LaptopRun "fail" $LASTEXITCODE
+  return
+}
+
 Write-Host ""
 Write-Host "Step 1 complete. Your Windows machine is ready for the Ubuntu environment." -ForegroundColor Green
 Write-Host ""
-Write-Host "Next: Run the Ubuntu script inside WSL to set up asdf, Node.js, zsh, and dev tools." -ForegroundColor Yellow
+Write-Host "Next: Run the Ubuntu script inside WSL to set up mise, Node.js, zsh, and dev tools." -ForegroundColor Yellow
 Write-Host "See the README for instructions. You will need to:" -ForegroundColor Yellow
 Write-Host "  1. Open WSL (run 'wsl' or open Windows Terminal)" -ForegroundColor Cyan
 Write-Host "  2. If first time: complete Ubuntu username/password setup" -ForegroundColor Cyan
-Write-Host "  3. Run the Ubuntu script from the README (use LAPTOP_SKIP_DOCKER=1 for WSL)" -ForegroundColor Cyan
+Write-Host "  3. Run the Ubuntu script from the README (for WSL, pipe it into `LAPTOP_SKIP_DOCKER=1 sh`)" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "Docker: Enable 'Use the WSL 2 based engine' in Docker Desktop Settings > General." -ForegroundColor Cyan
 
 Write-LaptopRun "ok"
+}
