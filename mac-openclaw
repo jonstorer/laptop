@@ -468,7 +468,10 @@ fi
 # Node comes from mise above; make it visible to the installer. Onboarding
 # (model login, the launch agent for the gateway, the Telegram channel) needs
 # secrets and a browser, so it stays a manual step in TODO.md.
-export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.openclaw/bin:$PATH"
+# The installer runs npm with a staging prefix, which fails through mise's
+# shim, so put Node's real bin directory first.
+NODE_BIN="$(dirname "$(mise which node)")"
+export PATH="$NODE_BIN:$HOME/.local/bin:$HOME/.openclaw/bin:$PATH"
 if ! command -v openclaw > /dev/null 2>&1; then
   echo "Installing OpenClaw ..."
   curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install.sh | bash -s -- --no-onboard
