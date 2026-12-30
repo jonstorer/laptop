@@ -35,9 +35,9 @@ trap 'ret=$?; log_run "$ret"; test $ret -ne 0 && printf "failed\n\n" >&2; exit $
 set -e
 
 sudo apt update
-sudo apt full-upgrade
+sudo env DEBIAN_FRONTEND=noninteractive apt full-upgrade -y
 
-sudo apt-get install -y ca-certificates curl gnupg
+sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg
 
 if [ ! -e "/etc/apt/keyrings/docker.gpg" ]; then
   sudo install -m 0755 -d /etc/apt/keyrings
@@ -53,10 +53,10 @@ fi
 
 sudo apt update
 
-sudo apt install -y \
+sudo env DEBIAN_FRONTEND=noninteractive apt install -y \
   build-essential gcc libssl-dev \
   zsh universal-ctags git htop gh jq gnupg openssl openssh-server \
-  silversearcher-ag shellcheck tmate tmux vim watch \
+  silversearcher-ag shellcheck sqlite3 tmate tmux vim watch \
   iptables-persistent \
   docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 
@@ -64,8 +64,55 @@ sudo apt install -y \
 sudo systemctl enable ssh
 sudo systemctl start ssh
 
+###############################################################################
+# SSH keys -- trust the public keys registered on the repo owner's GitHub     #
+###############################################################################
+
+# https://github.com/jonstorer.keys lists the public keys on that GitHub
+# account. They live in a marked block of ~/.ssh/authorized_keys that is
+# replaced on every run, so a key removed on GitHub is removed here; lines
+# added by hand outside the block stay. If the download fails the file is left
+# alone.
+GITHUB_KEYS_URL="https://github.com/jonstorer.keys"
+KEYS_BEGIN="# BEGIN laptop github keys"
+KEYS_END="# END laptop github keys"
+AUTH_KEYS="$HOME/.ssh/authorized_keys"
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$AUTH_KEYS"
+chmod 600 "$AUTH_KEYS"
+_keys="$( { curl -fsSL "$GITHUB_KEYS_URL" 2>/dev/null || wget -qO- "$GITHUB_KEYS_URL" 2>/dev/null; } | grep -E '^(ssh-|ecdsa-|sk-)' || true)"
+if [ -n "$_keys" ]; then
+  _ak_tmp="$AUTH_KEYS.tmp"
+  { awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip' "$AUTH_KEYS"
+    printf '%s\n%s\n%s\n' "$KEYS_BEGIN" "$_keys" "$KEYS_END"; } > "$_ak_tmp"
+  chmod 600 "$_ak_tmp"
+  mv "$_ak_tmp" "$AUTH_KEYS"
+  echo "Installed $(printf '%s\n' "$_keys" | wc -l | tr -d ' ') SSH key(s) from $GITHUB_KEYS_URL."
+else
+  echo "Warning: no SSH keys downloaded from $GITHUB_KEYS_URL; authorized_keys left as is." >&2
+fi
+
+# Password login over SSH is turned off only once authorized_keys holds a key
+# from the block, so a failed download can't lock anyone out. sshd reads a
+# drop-in from sshd_config.d (first value wins, so 10- beats distro files).
+SSHD_DROPIN="/etc/ssh/sshd_config.d/10-laptop.conf"
+if grep -qF "$KEYS_BEGIN" "$AUTH_KEYS" && grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config 2>/dev/null; then
+  if ! grep -qs '^PasswordAuthentication no' "$SSHD_DROPIN"; then
+    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee "$SSHD_DROPIN" > /dev/null
+    if sudo /usr/sbin/sshd -t; then
+      echo "Password login over SSH is off; keys only."
+      sudo systemctl reload ssh
+    else
+      sudo rm -f "$SSHD_DROPIN"
+      echo "Warning: sshd rejected the config; password login left on." >&2
+    fi
+  fi
+fi
+
 # Headless: allow SSH on port 22 and persist rules across reboots
-sudo iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+sudo iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null \
+  || sudo iptables -A INPUT -p tcp --dport 22 -j ACCEPT
 sudo netfilter-persistent save
 
 # Install mise and Node.js

@@ -38,9 +38,9 @@ trap 'ret=$?; log_run "$ret"; test $ret -ne 0 && printf "failed\n\n" >&2; exit $
 set -e
 
 sudo apt update
-sudo apt full-upgrade
+sudo env DEBIAN_FRONTEND=noninteractive apt full-upgrade -y
 
-sudo apt-get install -y ca-certificates gnupg wget
+sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates gnupg wget
 
 # Skip Docker setup when LAPTOP_SKIP_DOCKER=1 (e.g. WSL with Docker Desktop)
 if [ -z "${LAPTOP_SKIP_DOCKER}" ] && [ ! -e "/etc/apt/keyrings/docker.gpg" ]; then
@@ -57,12 +57,12 @@ fi
 
 sudo apt update
 
-apt_packages="build-essential gcc libssl-dev zsh universal-ctags git htop gh jq gnupg openssl openssh-server silversearcher-ag shellcheck tmate tmux vim watch"
+apt_packages="build-essential gcc libssl-dev zsh universal-ctags git htop gh jq gnupg openssl openssh-server silversearcher-ag shellcheck sqlite3 tmate tmux vim watch"
 if [ -z "${LAPTOP_SKIP_DOCKER}" ]; then
   apt_packages="$apt_packages docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
 fi
 # shellcheck disable=SC2086
-sudo apt install -y $apt_packages
+sudo env DEBIAN_FRONTEND=noninteractive apt install -y $apt_packages
 
 # Install mise and Node.js
 export PATH="$HOME/.local/bin:$PATH"
