@@ -14,7 +14,7 @@ Support For:
 
 * macOS (Apple Silicon) — `mac-agentic`
 * macOS (Apple Silicon or Intel x86_64) — `mac-bluebubbles`
-* macOS (Apple Silicon) — `mac-claude`
+* macOS (Apple Silicon) — `mac-openclaw`
 * macOS (Intel x86_64) — `mac-x86_64`
 * Ubuntu 26.04 LTS (amd64) — `ubuntu`
 * Ubuntu (via WSL2 on Windows) — `ubuntu-wsl`
@@ -46,12 +46,12 @@ Sets up a Mac as an iMessage bridge via BlueBubbles, which exposes Messages.app 
 curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-bluebubbles' | sh
 ```
 
-#### Mac — Dedicated Claude Box (Apple Silicon)
+#### Mac — OpenClaw Box (Apple Silicon)
 
-A Mac mini handed over to Claude Code: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs Claude Code, sets up a `~/claude-workspace`, an always-on `claude` tmux session (interactive Claude Code with Remote Control, restarted if it dies), a `claude-rc` session serving Remote Control for new sessions, and a machine briefing in `~/.claude/CLAUDE.md`. Claude Code permission prompts are skipped by default (nobody is there to approve them); set `LAPTOP_CLAUDE_PROMPTS=1` to keep them. Work arrives through a SQLite queue (`claude-enqueue`): items dedupe, order by priority, can be delayed and retry on their own, and a launchd job starts Claude only when something is due, so nothing polls through Claude. Also installs an `imessage-send` helper, the Bitwarden CLI, and an optional daily backup of notes, config and logs to a private git remote (`LAPTOP_CLAUDE_BACKUP_REMOTE`).
+A Mac mini that runs [OpenClaw](https://openclaw.ai), a gateway daemon that acts as a persistent agent and is reached over Telegram: unattended, reachable over SSH, Screen Sharing and Tailscale. Installs OpenClaw with a machine briefing in its workspace, the Claude Code CLI and desktop apps, and the tools an agent reaches for. Onboarding (model login, the gateway launch agent, the Telegram bot) is a manual step in `TODO.md`. Rerunning the script rebuilds a box that has died.
 
 ```sh
-curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-claude' | sh
+curl -H "Cache-Control: no-cache" -fsS 'https://raw.githubusercontent.com/jonstorer/laptop/main/mac-openclaw' | sh
 ```
 
 #### Mac — Intel (x86_64)
@@ -178,33 +178,21 @@ Sets zsh as the default shell and applies macOS defaults optimized for autonomou
 
 Writes a `TODO.md` to the working directory with live status checks for each manual step.
 
-#### Mac — Dedicated Claude Box (Apple Silicon)
+#### Mac — OpenClaw Box (Apple Silicon)
 
 Uses [Homebrew](http://brew.sh/) for package management. Apple Silicon only.
 
-**Apps and tools:** Google Chrome; gh, git, mise, uv, ripgrep, fd, shellcheck, jq, yq, cliclick, curl, wget, tmux, htop, tailscale, the Bitwarden CLI. Claude Code comes from its native installer. Node.js (LTS) and Python come from [mise](https://mise.jdx.dev) as global fallbacks.
+**Apps and tools:** Google Chrome, Claude and Claude Duet (casks); gh, git, mise, uv, ripgrep, fd, shellcheck, sqlite, jq, yq, cliclick, curl, wget, tmux, htop, tailscale, the Bitwarden CLI. Claude Code comes from its native installer, with a `~/.claude/settings.json` that skips permission prompts. Node.js (LTS) and Python come from [mise](https://mise.jdx.dev) as global fallbacks.
 
-**Claude's home:** `~/claude-workspace`, `~/.claude/settings.json` (permission prompts skipped unless `LAPTOP_CLAUDE_PROMPTS=1`), and `~/.claude/CLAUDE.md`, a briefing on the machine. Existing files are never overwritten. 
-
-**Always-on sessions:** two tmux sessions, each running a supervisor that restarts Claude with backoff (5s doubling to 60s, reset after a 5-minute run) and logs every restart with its exit code to `~/.laptop/logs/<session>.log`.
-- `claude`: interactive Claude Code with Remote Control, started with `--resume` on one fixed conversation (the UUID in `~/.config/claude-box/session-id`, so the dispatcher's `claude -p` runs are never picked up). With no saved conversation it starts a new one under the same UUID.
-- `claude-rc`: `claude remote-control --spawn same-dir --capacity 4 --continue`, so new sessions can be started from the Claude iOS app and claude.ai/code. `same-dir` because `~/claude-workspace` holds several projects and isn't a git repo, which rules out `worktree`; capacity is 4 because the default of 32 is far beyond a 16GB Mac. `--continue` reattaches to the sessions the server last recorded (the CLI allows about 4 hours); if it fails within 15 seconds the server starts again without it.
-
-A launchd job re-creates a missing session within a minute (killed tmux server, reboot after auto-login) and replaces an older plain-shell `claude` session. The health check alerts if a session is missing or no `claude` runs inside it. Re-running the script upgrades an existing machine; an existing `~/.claude/CLAUDE.md` is never overwritten, and `TODO.md` shows how to refresh it. Remote Control needs a claude.ai login (not an API key or `claude setup-token`), and each session needs one first attach to answer its trust and Remote Control prompts.
-
-**Queue:** `claude-enqueue` adds work to a SQLite queue in `~/claude-workspace/.queue`. A launchd job checks it every minute with plain SQL and starts `claude -p` only when items are due (batched, with retries). Log: `~/.laptop/logs/dispatch.log`.
-
-**iMessage:** `imessage-send <handle> <text>` texts the owner through Messages.app, which a LaunchAgent pokes every 5 minutes.
-
-**Backup:** with `LAPTOP_CLAUDE_BACKUP_REMOTE` set to a private git remote, a daily job at 03:00 pushes notes, config and logs.
+**OpenClaw:** installed with the official installer, without onboarding. `~/.openclaw/workspace/AGENTS.md` briefs the agent on the machine and tells it to act without checking in first. Existing files are never overwritten.
 
 **Remote access:** SSH and Screen Sharing enabled, Tailscale installed and authenticated last, so the rest finishes before the browser login.
 
-**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes logging disk, swap, UPS power and the Claude sessions to `/var/log/laptop-health.log`.
+**Power:** sleep disabled, wake-on-LAN and auto-restart after power loss enabled, and a health check every 15 minutes logging disk, swap, UPS power and the OpenClaw gateway to `/var/log/laptop-health.log`.
 
-Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults.
+Sets zsh as the default shell and applies the automation-friendly subset of macOS defaults. Every run is logged in full to `~/.laptop/logs`, and logs are kept.
 
-Writes a `TODO.md` to `$HOME` with live status checks for each manual step (FileVault, auto-login, Tailscale ACL, the box's own Apple ID, Bitwarden, OpenRouter limit, permissions, backups).
+Writes a `TODO.md` to `$HOME` with instructions and a live status check for each manual step (FileVault, auto-login, Tailscale, Claude login, OpenClaw onboarding, Telegram, Bitwarden).
 
 #### Mac — Intel (x86_64)
 
