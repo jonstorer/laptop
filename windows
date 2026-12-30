@@ -3,7 +3,7 @@
 Write-Host "Running laptop script..."
 
 # --- Run logging -------------------------------------------------------------
-# Append one tab-separated line per run to ~\.laptop\runs.log so it's easy to
+# Append one tab-separated line per run to ~\.laptop\logs\runs.log so it's easy to
 # see which script ran on which host, when, for how long, against which repo
 # commit, and the outcome (ok / fail / reboot). The commit is fetched from the
 # GitHub API and falls back to "unknown" when offline.
@@ -18,7 +18,7 @@ function Write-LaptopRun {
     if ($resp.sha) { $commit = $resp.sha.Substring(0, [Math]::Min(12, $resp.sha.Length)) }
   } catch { }
   $dur = [int]((Get-Date) - $LaptopRunStart).TotalSeconds
-  $dir = Join-Path $HOME ".laptop"
+  $dir = Join-Path $HOME ".laptop\logs"
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $line = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}s" -f `
     (Get-Date -Format "yyyy-MM-ddTHH:mm:sszzz"), $LaptopScript, $env:COMPUTERNAME, $commit, $Outcome, $dur
