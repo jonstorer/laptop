@@ -301,6 +301,10 @@ brew bundle --file=- <<BREWFILE
 # flows done over Screen Sharing
 cask "google-chrome"
 
+# Claude desktop app, and Claude Duet
+cask "claude"
+cask "claude-duet"
+
 # Dev tools
 brew "gh"
 brew "git"
@@ -347,6 +351,39 @@ ZPROFILE="$HOME/.zprofile.local"
 if ! grep -qF 'mise activate' "$ZPROFILE" 2>/dev/null; then
   # shellcheck disable=SC2016
   printf '\neval "$(mise activate zsh)"\n' >> "$ZPROFILE"
+fi
+
+###############################################################################
+# Claude Code CLI -- native installer                                         #
+###############################################################################
+
+if ! command -v claude > /dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; then
+  echo "Installing Claude Code CLI ..."
+  /bin/bash -c "$(curl -fsSL https://claude.ai/install.sh)"
+else
+  echo "Claude Code CLI already installed, skipping."
+fi
+
+if ! grep -qF '.local/bin' "$ZPROFILE" 2>/dev/null; then
+  # shellcheck disable=SC2016
+  printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$ZPROFILE"
+fi
+
+# Nobody is at the keyboard to approve prompts, so skip them. Keep anything you
+# can't afford to lose off this box. An existing file is never overwritten, so
+# edits made on the box stick.
+mkdir -p "$HOME/.claude"
+SETTINGS="$HOME/.claude/settings.json"
+if [ ! -f "$SETTINGS" ]; then
+  cat > "$SETTINGS" <<'SETTINGSJSON'
+{
+  "model": "sonnet",
+  "theme": "auto",
+  "agentPushNotifEnabled": true,
+  "permissions": { "defaultMode": "bypassPermissions" },
+  "skipDangerousModePermissionPrompt": true
+}
+SETTINGSJSON
 fi
 
 ###############################################################################
@@ -398,6 +435,7 @@ _VNC=$(_ok "nc -z localhost 5900")
 _TS=$(_ok "$_TS_CHECK")
 _GIT=$(_ok "git config --global user.name | grep -q . && git config --global user.email | grep -q .")
 _GH=$(_ok "gh auth status")
+_CLAUDE=$(_ok "claude auth status")
 _BW=$(_ok "bw login --check")
 _GENERATED=$(date '+%Y-%m-%d %H:%M:%S')
 TODO_FILE="$HOME/TODO.md"
@@ -420,6 +458,8 @@ _Last updated: $_GENERATED — rerun mac-openclaw to refresh status._
 - [$_GH] Authenticate GitHub CLI: \`gh auth login\`. Use a dedicated account or a fine-grained token scoped to only the repos the agent should touch
 - [ ] Full Disk Access (System Settings → Privacy & Security) for \`/usr/libexec/sshd-keygen-wrapper\` so the agent can read protected folders over SSH
 - [ ] For browser/GUI tasks, grant Accessibility and Screen Recording to Google Chrome and to \`/usr/libexec/sshd-keygen-wrapper\`
+- [$_CLAUDE] Authenticate the Claude CLI: run \`claude\` and then \`/login\` with your claude.ai subscription (needs an interactive terminal: SSH or Screen Sharing)
+- [ ] Open the Claude and Claude Duet apps once and sign in, then add both to System Settings → General → Login Items so they return after a reboot
 - [$_BW] Bitwarden: create a free Bitwarden account for this box, share a collection from your own account with it as view-only (it can read passwords, not change them), then run \`bw login\`
 TODO
 
@@ -442,8 +482,9 @@ echo "Status:"
 echo "  [$_SSH] SSH listening (port 22)"
 echo "  [$_VNC] Screen Sharing listening (port 5900)"
 echo "  [$_TS] Tailscale authenticated and running"
+echo "  [$_CLAUDE] Claude Code authenticated"
 echo ""
-case "$_SSH$_VNC$_TS" in
+case "$_SSH$_VNC$_TS$_CLAUDE" in
   *" "*) echo "Anything unchecked above: see the matching item in $TODO_FILE."; echo "" ;;
 esac
 echo "Health checks: every 15 min via LaunchDaemon (com.laptop.health-check)."
